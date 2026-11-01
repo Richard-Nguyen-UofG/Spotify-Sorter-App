@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, errorText, isLoginError, onMlProgress, onSyncProgress,
+  api, errorText, isLoginError, onMlProgress, onMlScored, onSyncProgress,
   type Playlist, type QueueItem, type Status, type SyncProgress,
 } from './api';
 import Login from './views/Login';
@@ -56,8 +56,9 @@ export default function App() {
     }
     setMlRunning(true);
     try {
+      // Suggestions reload on the mid-run 'ml-scored' event, not here: the re-checks after it
+      // don't change them, and reloading clears what's ticked for the current song.
       await api.runMl();
-      setMlVersion((v) => v + 1);
     } catch (e) {
       reportError(e);
     } finally {
@@ -114,9 +115,11 @@ export default function App() {
     void refreshStatus();
     const unlistenSync = onSyncProgress(setProgress);
     const unlistenMl = onMlProgress(setMlProgress);
+    const unlistenScored = onMlScored(() => setMlVersion((v) => v + 1));
     return () => {
       void unlistenSync.then((f) => f());
       void unlistenMl.then((f) => f());
+      void unlistenScored.then((f) => f());
     };
   }, [refreshStatus]);
 
@@ -148,6 +151,25 @@ export default function App() {
     await api.logout();
     await refreshStatus();
   };
+
+  const toggleBackground = async () => {
+    try {
+      await api.setBackgroundEnabled(!status.backgroundEnabled);
+    } catch (e) {
+      reportError(e);
+    }
+    await refreshStatus();
+  };
+  const lastRun = status.backgroundLastRun;
+  const backgroundProblem = status.backgroundEnabled
+    && (!!status.backgroundTaskError || lastRun?.result === 'error' || !!lastRun?.summary.includes('not synced'));
+  const backgroundTitle = [
+    'Every day around 1 PM (or when the PC is next on and plugged in), syncs Liked Songs and looks up '
+      + 'new songs’ audio, lyrics and genres, so they’re ready when you sort.',
+    status.backgroundTaskError && `Couldn't set it up with Windows: ${status.backgroundTaskError}`,
+    lastRun ? `Last run ${new Date(lastRun.at).toLocaleString()} (${lastRun.result}): ${lastRun.summary}` : 'Hasn’t run yet.',
+    `Click to turn ${status.backgroundEnabled ? 'off' : 'on'}.`,
+  ].filter(Boolean).join('\n\n');
 
   return (
     <div className="app">
@@ -181,6 +203,9 @@ export default function App() {
               </button>
             )
           )}
+          <button className="ghost small" onClick={() => void toggleBackground()} title={backgroundTitle}>
+            Daily sync: {status.backgroundEnabled ? 'on' : 'off'}{backgroundProblem ? ' ⚠' : ''}
+          </button>
           <span className="muted small" title="Spotify Web API requests made by this app today">
             {status.apiCallsToday} API calls today
           </span>

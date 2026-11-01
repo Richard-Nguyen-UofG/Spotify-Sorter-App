@@ -300,8 +300,27 @@ pub async fn sync_library(
     }
 
     emit(app, "Loading Liked Songs…", total, total);
+    let liked_count = sync_liked(db, spotify).await?;
+    db::set_setting(&db::lock(db), "last_sync", &chrono::Local::now().to_rfc3339())?;
+
+    emit(app, "Up to date", total, total);
+    let calls_after = db::api_calls_today(&db::lock(db))?;
+    Ok(SyncSummary {
+        playlists: lists.len(),
+        playlists_downloaded: total,
+        playlists_topped_up: topped_up,
+        playlists_deferred: deferred,
+        deferred_requests,
+        liked: liked_count,
+        api_calls: calls_after - calls_before,
+    })
+}
+
+/// Replaces the stored Liked Songs with Spotify's current list; returns how many there are.
+/// Also what the daily background run does (playlists only change when the app is open).
+pub async fn sync_liked(db: &Db, spotify: &Spotify) -> AppResult<usize> {
     let liked = spotify.get_all_pages("me/tracks?limit=50").await?;
-    let liked_count = {
+    let count = {
         let mut conn = db::lock(db);
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM liked", [])?;
@@ -322,22 +341,10 @@ pub async fn sync_library(
             "DELETE FROM liked_override WHERE track_id NOT IN (SELECT track_id FROM liked)",
             [],
         )?;
-        db::set_setting(&tx, "last_sync", &chrono::Local::now().to_rfc3339())?;
         tx.commit()?;
         count
     };
-
-    emit(app, "Up to date", total, total);
-    let calls_after = db::api_calls_today(&db::lock(db))?;
-    Ok(SyncSummary {
-        playlists: lists.len(),
-        playlists_downloaded: total,
-        playlists_topped_up: topped_up,
-        playlists_deferred: deferred,
-        deferred_requests,
-        liked: liked_count,
-        api_calls: calls_after - calls_before,
-    })
+    Ok(count)
 }
 
 #[cfg(test)]

@@ -115,7 +115,8 @@ r#"
 UPDATE playlists SET kind = 'memory'
 WHERE kind = 'unsorted' AND (lower(name) LIKE '%memory%' OR lower(name) LIKE '%memories%');
 "#,
-// Audio/lyrics suggestions, written by ml/sorter_ml.py (which also creates these if missing).
+// Audio/lyrics suggestions, written by ml/sorter_ml.py (which also creates these if missing, and
+// adds a `misses` column to ml_audio, ml_lyrics and artists for its re-check backoff).
 r#"
 CREATE TABLE IF NOT EXISTS ml_audio (
     track_id   TEXT PRIMARY KEY,
@@ -211,6 +212,9 @@ CREATE TABLE explore_log (
 pub fn open(path: &Path) -> AppResult<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    // The analysis script and the background run write to the same file; wait for them rather
+    // than failing with "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         conn.execute_batch(migration)?;

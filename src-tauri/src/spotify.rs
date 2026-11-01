@@ -218,7 +218,13 @@ impl Spotify {
         self.refresh(&mut tokens).await
     }
 
+    /// Spotify replaces the refresh token on every refresh and the old one stops working. The app
+    /// and its background run (`--background`) share the stored token, so each refresh starts from
+    /// whatever is in Credential Manager now, in case the other one refreshed since.
     async fn refresh(&self, tokens: &mut Tokens) -> AppResult<()> {
+        if let Some(stored) = load_refresh_token() {
+            tokens.refresh = Some(stored);
+        }
         let refresh = tokens.refresh.clone().ok_or(AppError::NotLoggedIn)?;
         let resp = self
             .http
@@ -234,6 +240,12 @@ impl Spotify {
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
             if body["error"] == "invalid_grant" || body["error"] == "invalid_client" {
+                // The other process may have refreshed while this request was in flight: then
+                // a newer token is stored, and that one is used instead of logging out.
+                if let Some(stored) = load_refresh_token().filter(|s| *s != refresh) {
+                    tokens.refresh = Some(stored);
+                    return Box::pin(self.refresh(tokens)).await;
+                }
                 // Refresh tokens now expire after six months, and a token from a different
                 // Client ID is useless; either way the user has to log in again.
                 tokens.access = None;

@@ -51,7 +51,27 @@ impl Drop for RunningGuard {
     }
 }
 
+/// Runs the app's analysis, relaying progress to the window. If the background run is analysing,
+/// this waits for it and then scores, so suggestions still refresh.
 pub async fn run_update(app: &AppHandle, db: &Db, db_path: &Path) -> AppResult<()> {
+    run(db, db_path, true, |stage, progress| {
+        // Liked Songs were rescored; the run carries on with re-checks, which don't change them.
+        if stage == "scored" {
+            let _ = app.emit("ml-scored", ());
+        }
+        let _ = app.emit("ml-progress", progress);
+    })
+    .await
+}
+
+/// Runs the analysis script, passing each progress line (stage, progress) to `on_event`.
+/// Without `wait_for_lock` it ends at once if another analysis is running.
+pub async fn run(
+    db: &Db,
+    db_path: &Path,
+    wait_for_lock: bool,
+    mut on_event: impl FnMut(&str, SyncProgress) + Send,
+) -> AppResult<()> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err(AppError::msg("Audio analysis is already running."));
     }
@@ -65,8 +85,11 @@ pub async fn run_update(app: &AppHandle, db: &Db, db_path: &Path) -> AppResult<(
     cmd.arg(&script)
         .arg("update")
         .arg("--db")
-        .arg(db_path)
-        .env("PYTHONIOENCODING", "utf-8")
+        .arg(db_path);
+    if wait_for_lock {
+        cmd.arg("--wait-for-lock");
+    }
+    cmd.env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -92,8 +115,8 @@ pub async fn run_update(app: &AppHandle, db: &Db, db_path: &Path) -> AppResult<(
         if stage == "error" {
             last_error = Some(message.clone());
         }
-        let _ = app.emit(
-            "ml-progress",
+        on_event(
+            stage,
             SyncProgress {
                 message,
                 done: event["done"].as_u64().unwrap_or(0) as usize,

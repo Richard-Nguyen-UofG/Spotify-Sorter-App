@@ -1,4 +1,4 @@
-    """Audio + lyrics suggestions for Spotify Sorter.
+"""Audio + lyrics suggestions for Spotify Sorter.
 
 Reads the app's SQLite database and:
   1. fills in features for songs that don't have them yet:
@@ -75,13 +75,22 @@ KEPT_KINDS = KEEPER_KINDS + ("skimmed", "gold", "gold_all")
 HEARD_KINDS = KEPT_KINDS + ("internal", "semester")
 MIN_MEMBERS = 5
 
-# Songs Deezer/LRCLIB didn't have get looked up again after a while, a few per run, since
-# catalogues grow (new releases often get lyrics weeks later).
-RECHECK_AFTER_DAYS = 90
-RECHECK_PER_RUN = 25
-# Lookups that failed (network trouble, server busy) are retried at most once a day, since an
-# analysis can run several times a day (after each sync and after playlist category edits).
-RETRY_ERRORS_AFTER_HOURS = 24
+# Songs Deezer/LRCLIB didn't have (and artists MusicBrainz had no genres for) get looked up again
+# after a while, a few per run, since catalogues grow (new releases often get lyrics weeks later).
+# The wait doubles with each miss in a row (45, 90, 180, 360 days, then yearly), so lookups that
+# keep finding nothing (slowed edits, mashups) fade into the background instead of repeating forever.
+# Re-checks run after Liked Songs are scored, so they never delay suggestions.
+RECHECK_FIRST_DAYS = 45
+RECHECK_MAX_DAYS = 365
+RECHECK_PER_RUN = 50
+# Lookups that failed (network trouble, server busy) are retried at most about once a day, since an
+# analysis can run several times a day (after each sync and after playlist category edits). Under
+# 24 h so the daily background run, which starts at a slightly different time each day, still
+# retries yesterday's failures.
+RETRY_ERRORS_AFTER_HOURS = 20
+# A song whose lookup fails this many times in a row (e.g. a preview that won't decode, an empty
+# title) is treated as a miss instead, so it joins the re-check backoff rather than retrying daily.
+ERRORS_BEFORE_MISS = 3
 
 SR = 24000  # MERT's sample rate
 
@@ -91,13 +100,17 @@ CREATE TABLE IF NOT EXISTS ml_audio (
     status     TEXT NOT NULL,          -- ok | no_preview | error | stale (older audio model)
     source     TEXT,                   -- isrc | search
     embedding  BLOB,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    misses     INTEGER NOT NULL DEFAULT 0, -- no_preview results in a row
+    errors     INTEGER NOT NULL DEFAULT 0  -- failed lookups in a row
 );
 CREATE TABLE IF NOT EXISTS ml_lyrics (
     track_id   TEXT PRIMARY KEY,
     status     TEXT NOT NULL,          -- ok | instrumental | missing | error
     embedding  BLOB,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    misses     INTEGER NOT NULL DEFAULT 0, -- missing results in a row
+    errors     INTEGER NOT NULL DEFAULT 0  -- failed lookups in a row
 );
 CREATE TABLE IF NOT EXISTS ml_scores (
     track_id TEXT NOT NULL,
@@ -113,7 +126,8 @@ CREATE TABLE IF NOT EXISTS artists (
     id         TEXT PRIMARY KEY,
     name       TEXT,
     genres     TEXT,                   -- JSON list; NULL if MusicBrainz had none
-    fetched_at TEXT NOT NULL
+    fetched_at TEXT NOT NULL,
+    misses     INTEGER NOT NULL DEFAULT 0  -- lookups in a row that found no genres
 );
 CREATE TABLE IF NOT EXISTS ml_genres (
     track_id  TEXT PRIMARY KEY,
@@ -140,6 +154,16 @@ def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.execute("PRAGMA busy_timeout = 30000")
     db.executescript(SCHEMA)
+    # Tables the app created before miss/error counting existed: each earlier miss counts as one.
+    for table, column, backfill in (("ml_audio", "misses", "status = 'no_preview'"),
+                                    ("ml_lyrics", "misses", "status = 'missing'"),
+                                    ("artists", "misses", "genres IS NULL"),
+                                    ("ml_audio", "errors", "status = 'error'"),
+                                    ("ml_lyrics", "errors", "status = 'error'")):
+        if column not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+            db.execute(f"UPDATE {table} SET {column} = 1 WHERE {backfill}")
+            db.commit()
     return db
 
 
@@ -229,17 +253,41 @@ def due_for_retry(db, table):
     return {tid for (tid,) in db.execute(f"SELECT track_id FROM {table} WHERE status = 'error' AND updated_at < ?", (cutoff,))}
 
 
-def stale_misses(db, table, status, ids):
-    """Up to RECHECK_PER_RUN songs (of `ids`) marked `status` longest ago, if over RECHECK_AFTER_DAYS.
+def recheck_due(checked_at, misses):
+    """When a lookup that has found nothing `misses` times in a row is next due."""
+    days = min(RECHECK_FIRST_DAYS * 2 ** max(misses - 1, 0), RECHECK_MAX_DAYS)
+    return datetime.fromisoformat(checked_at) + timedelta(days=days)
 
-    A re-check that misses again rewrites updated_at, so the backlog rotates through over time.
-    """
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=RECHECK_AFTER_DAYS)).isoformat()
-    wanted = set(ids)
-    rows = db.execute(
-        f"SELECT track_id FROM {table} WHERE status = ? AND updated_at < ? ORDER BY updated_at",
-        (status, cutoff))
-    return [tid for (tid,) in rows if tid in wanted][:RECHECK_PER_RUN]
+
+def due_rechecks(rows, wanted):
+    """Up to RECHECK_PER_RUN keys (of `wanted`) from (key, checked_at, misses) rows that are due,
+    most overdue first. A re-check rewrites checked_at, so the backlog rotates through over time."""
+    current = datetime.now(timezone.utc)
+    due = sorted((at, key) for key, checked_at, misses in rows
+                 if key in wanted and (at := recheck_due(checked_at, misses)) <= current)
+    return [key for _, key in due[:RECHECK_PER_RUN]]
+
+
+def stale_misses(db, table, status, ids):
+    """Songs (of `ids`) marked `status` that are due a re-check."""
+    rows = db.execute(f"SELECT track_id, updated_at, misses FROM {table} WHERE status = ?", (status,))
+    return due_rechecks(rows, set(ids))
+
+
+def store_unfound(db, table, miss_status, tid, status, extra=None):
+    """Stores a lookup that found nothing usable: a miss (`miss_status`) adds to the miss count, a
+    failure ('error') to the error count, and ERRORS_BEFORE_MISS failures in a row become a miss."""
+    extra = extra or {}
+    cols = ["track_id", "status", "embedding", "updated_at", "misses", "errors", *extra]
+    values = [tid, status, None, now(), int(status == miss_status), int(status == "error"), *extra.values()]
+    db.execute(
+        f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
+        " ON CONFLICT (track_id) DO UPDATE SET status = excluded.status, embedding = NULL,"
+        " updated_at = excluded.updated_at, misses = misses + excluded.misses,"
+        " errors = CASE WHEN excluded.status = 'error' THEN errors + 1 ELSE 0 END"
+        + "".join(f", {c} = excluded.{c}" for c in extra), values)
+    db.execute(f"UPDATE {table} SET status = ?, misses = misses + 1, errors = 0"
+               " WHERE track_id = ? AND status = 'error' AND errors >= ?", (miss_status, tid, ERRORS_BEFORE_MISS))
 
 
 def tracks_needing_features(db):
@@ -378,20 +426,25 @@ def run_pool(items, fetch, consume, workers, stage, label, counts, host):
     consume(None)  # flush
 
 
-def fill_audio(db, ids):
+def fill_audio(db, ids, rechecks=False):
+    """Analyses songs with no audio yet (and failed lookups due a retry), or with `rechecks`, the
+    songs Deezer had no preview for that are due a re-check."""
     stored = db.execute("SELECT value FROM ml_meta WHERE key = 'audio_model'").fetchone()
     if not stored or json.loads(stored[0]) != AUDIO_VERSION:
         # Embeddings from another model aren't comparable: re-analyse everything.
         db.execute("UPDATE ml_audio SET status = 'stale' WHERE status = 'ok'")
         set_meta(db, "audio_model", AUDIO_VERSION)
-    have = {r[0]: r[1] for r in db.execute("SELECT track_id, status FROM ml_audio")}
-    retry = due_for_retry(db, "ml_audio")
-    pending = [tid for tid in ids if have.get(tid) in (None, "stale") or tid in retry]
-    pending += stale_misses(db, "ml_audio", "no_preview", ids)
+    if rechecks:
+        pending = stale_misses(db, "ml_audio", "no_preview", ids)
+    else:
+        have = {r[0]: r[1] for r in db.execute("SELECT track_id, status FROM ml_audio")}
+        retry = due_for_retry(db, "ml_audio")
+        pending = [tid for tid in ids if have.get(tid) in (None, "stale") or tid in retry]
     if not pending:
         return
     tracks = list(load_tracks(db, pending).values())
-    emit("audio", f"Loading audio model for {len(tracks)} songs…", 0, len(tracks))
+    what = "re-checking previews of" if rechecks else "for"
+    emit("audio", f"Loading audio model, {what} {len(tracks)} songs…", 0, len(tracks))
     embedder = AudioEmbedder()
     batch = []
     counts = defaultdict(int)
@@ -413,16 +466,14 @@ def fill_audio(db, ids):
         tid, audio, status, source = result
         counts[status] += 1
         if audio is None:
-            db.execute(
-                "INSERT OR REPLACE INTO ml_audio (track_id, status, source, embedding, updated_at) VALUES (?, ?, ?, NULL, ?)",
-                (tid, status, source, now()))
+            store_unfound(db, "ml_audio", "no_preview", tid, status, {"source": source})
         else:
             batch.append((tid, audio, source))
             if len(batch) >= 16:
                 flush()
 
-    run_pool(tracks, fetch_audio, consume, workers=8, stage="audio", label="Analysing audio",
-             counts=counts, host="api.deezer.com")
+    run_pool(tracks, fetch_audio, consume, workers=8, stage="audio",
+             label="Re-checking previews" if rechecks else "Analysing audio", counts=counts, host="api.deezer.com")
     db.commit()
 
 
@@ -477,15 +528,20 @@ class TextEmbedder:
         return result / np.where(n == 0, 1, n)
 
 
-def fill_lyrics(db, ids):
-    have = {r[0]: r[1] for r in db.execute("SELECT track_id, status FROM ml_lyrics")}
-    retry = due_for_retry(db, "ml_lyrics")
-    pending = [tid for tid in ids if have.get(tid) is None or tid in retry]
-    pending += stale_misses(db, "ml_lyrics", "missing", ids)
+def fill_lyrics(db, ids, rechecks=False):
+    """Fetches lyrics for songs that have none looked up yet (and failed lookups due a retry), or
+    with `rechecks`, the songs LRCLIB didn't have that are due a re-check."""
+    if rechecks:
+        pending = stale_misses(db, "ml_lyrics", "missing", ids)
+    else:
+        have = {r[0]: r[1] for r in db.execute("SELECT track_id, status FROM ml_lyrics")}
+        retry = due_for_retry(db, "ml_lyrics")
+        pending = [tid for tid in ids if have.get(tid) is None or tid in retry]
     if not pending:
         return
     tracks = list(load_tracks(db, pending).values())
-    emit("lyrics", f"Loading lyrics model for {len(tracks)} songs…", 0, len(tracks))
+    what = "re-checking" if rechecks else "for"
+    emit("lyrics", f"Loading lyrics model, {what} {len(tracks)} songs…", 0, len(tracks))
     embedder = TextEmbedder()
     batch = []
     counts = defaultdict(int)
@@ -511,14 +567,12 @@ def fill_lyrics(db, ids):
             if len(batch) >= 16:  # small batches: results are saved as they come in
                 flush()
         else:
-            db.execute(
-                "INSERT OR REPLACE INTO ml_lyrics (track_id, status, embedding, updated_at) VALUES (?, ?, NULL, ?)",
-                (tid, status, now()))
+            store_unfound(db, "ml_lyrics", "missing", tid, status)
             db.commit()
 
     # One worker: LRCLIB asks clients to send requests sequentially.
-    run_pool(tracks, fetch_lyrics, consume, workers=1, stage="lyrics", label="Fetching lyrics",
-             counts=counts, host="lrclib.net")
+    run_pool(tracks, fetch_lyrics, consume, workers=1, stage="lyrics",
+             label="Re-checking lyrics" if rechecks else "Fetching lyrics", counts=counts, host="lrclib.net")
     db.commit()
 
 
@@ -545,20 +599,20 @@ def musicbrainz_genres(artist_id, name):
     return combined or None
 
 
-def fill_artist_genres(db, ids):
-    """Looks up artists of the given songs that haven't been looked up yet, plus a few whose last
-    lookup found nothing and is over RECHECK_AFTER_DAYS old (MusicBrainz keeps growing)."""
+def fill_artist_genres(db, ids, rechecks=False):
+    """Looks up artists of the given songs that haven't been looked up yet, or with `rechecks`, a
+    few whose last lookup found nothing and are due a re-check (MusicBrainz keeps growing)."""
     wanted = set(ids)
     artists = {}
     for aid, name, tid in db.execute("SELECT artist_id, artist_name, track_id FROM track_artists WHERE artist_id IS NOT NULL"):
         if tid in wanted:
             artists.setdefault(aid, name)
-    have = {r[0] for r in db.execute("SELECT id FROM artists")}
-    todo = [(a, n) for a, n in artists.items() if a not in have]
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=RECHECK_AFTER_DAYS)).isoformat()
-    todo += [(a, n) for a, n in db.execute(
-        "SELECT id, name FROM artists WHERE genres IS NULL AND fetched_at < ? ORDER BY fetched_at", (cutoff,))
-        if a in artists][:RECHECK_PER_RUN]
+    if rechecks:
+        todo = [(a, artists[a]) for a in due_rechecks(
+            db.execute("SELECT id, fetched_at, misses FROM artists WHERE genres IS NULL"), artists)]
+    else:
+        have = {r[0] for r in db.execute("SELECT id FROM artists")}
+        todo = [(a, n) for a, n in artists.items() if a not in have]
     if not todo:
         return
     counts = defaultdict(int)
@@ -569,12 +623,16 @@ def fill_artist_genres(db, ids):
             counts["error"] += 1
             continue
         counts["found" if genres else "none"] += 1
-        db.execute("INSERT OR REPLACE INTO artists (id, name, genres, fetched_at) VALUES (?, ?, ?, ?)",
-                   (aid, name, json.dumps(genres) if genres else None, now()))
+        db.execute("INSERT INTO artists (id, name, genres, fetched_at, misses) VALUES (?, ?, ?, ?, ?)"
+                   " ON CONFLICT (id) DO UPDATE SET name = excluded.name, genres = excluded.genres,"
+                   " fetched_at = excluded.fetched_at,"
+                   " misses = CASE WHEN excluded.genres IS NULL THEN misses + 1 ELSE 0 END",
+                   (aid, name, json.dumps(genres) if genres else None, now(), int(not genres)))
         db.commit()
         if k % 10 == 0 or k == len(todo):
             tally = ", ".join(f"{n} {s}" for s, n in sorted(counts.items()))
-            emit("genres", f"Artist genres ({k}/{len(todo)}): {tally}", k, len(todo))
+            label = "Re-checking artist genres" if rechecks else "Artist genres"
+            emit("genres", f"{label} ({k}/{len(todo)}): {tally}", k, len(todo))
 
 
 # ----------------------------------------------------------------------------- dataset
@@ -813,7 +871,8 @@ def score_liked(db):
         "audio_model": AUDIO_VERSION, "text_model": TEXT_MODEL, "lyrics_weight": LYRICS_WEIGHT,
         "genre_weight": GENRE_WEIGHT, "genre_vocab": len(lib.genre_vocab), "neighbours": NEIGHBOURS,
         "reference_songs": len(lib.universe), "targets": len(lib.targets)})
-    emit("score", f"Scored {len(liked)} liked song{'s' if len(liked) != 1 else ''}", len(liked), len(liked))
+    # "scored" tells the app to reload suggestions now, while the run goes on to re-checks.
+    emit("scored", f"Scored {len(liked)} liked song{'s' if len(liked) != 1 else ''}", len(liked), len(liked))
 
 
 # ----------------------------------------------------------------------------- main
@@ -840,30 +899,46 @@ def main():
     parser.add_argument("command", choices=["update", "eval"])
     parser.add_argument("--db", default=default_db())
     parser.add_argument("--skip-lyrics", action="store_true")
+    # The app passes this so that, if the background run is analysing, it waits and then scores
+    # (quickly, as that run did the lookups) instead of ending with nothing to show.
+    parser.add_argument("--wait-for-lock", action="store_true")
     args = parser.parse_args()
 
     lock = acquire_lock(args.db)
+    if lock is None and args.wait_for_lock:
+        emit("wait", "Waiting for the background analysis to finish…")
+        while lock is None:
+            time.sleep(2)
+            lock = acquire_lock(args.db)
     if lock is None:
         emit("done", "Another audio analysis is already running")
         return
 
     db = connect(args.db)
     ids = tracks_needing_features(db)
-    fill_audio(db, ids)
-    if not args.skip_lyrics:
-        fill_lyrics(db, ids)
     # Genres only matter for the reference library (kept songs) and the songs being sorted.
     kinds = ",".join(f"'{k}'" for k in KEPT_KINDS)
     genre_ids = [r[0] for r in db.execute(f"""
         SELECT DISTINCT pt.track_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
         WHERE p.present = 1 AND p.owned = 1 AND p.kind IN ({kinds})
         UNION SELECT track_id FROM liked""")]
-    fill_artist_genres(db, genre_ids)
+
+    def fill(rechecks):
+        fill_audio(db, ids, rechecks)
+        if not args.skip_lyrics:
+            fill_lyrics(db, ids, rechecks)
+        fill_artist_genres(db, genre_ids, rechecks)
+
+    fill(rechecks=False)
     if args.command == "eval":
+        fill(rechecks=True)
         report = evaluate(db)
         emit("done", "Evaluation finished", report=report)
     else:
+        # Score first so new songs' suggestions don't wait on re-checks; what those find is used
+        # from the next run on (rescoring now would reset whatever is ticked in Sort).
         score_liked(db)
+        fill(rechecks=True)
         emit("done", "Suggestions updated")
 
 

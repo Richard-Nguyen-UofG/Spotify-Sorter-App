@@ -211,4 +211,10 @@ pub struct Status {
     pub missing_scopes: Vec<String>,
     /// Seconds left of a pause Spotify asked for; nothing is sent until then.
     pub cooldown_secs: Option<u64>,
+    /// Whether the daily background run is on (see background.rs).
+    pub background_enabled: bool,
+    /// Its latest outcome: `{ at, result: "ok" | "skipped" | "error", summary }`.
+    pub background_last_run: Option<serde_json::Value>,
+    /// Why registering the daily task with Windows failed, if it did.
+    pub background_task_error: Option<String>,
 }

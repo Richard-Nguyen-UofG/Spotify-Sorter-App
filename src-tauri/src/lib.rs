@@ -1,3 +1,4 @@
+mod background;
 mod db;
 mod error;
 mod explore;
@@ -25,6 +26,8 @@ pub struct AppState {
     spotify: Spotify,
     /// Sound/lyrics vectors for Explore, loaded on first use and dropped after each analysis run.
     vectors: Mutex<Option<Arc<explore::VectorIndex>>>,
+    /// Tells the daily background run the app is open (it then leaves syncing to the app).
+    _app_lock: Option<std::fs::File>,
 }
 
 impl AppState {
@@ -74,6 +77,10 @@ async fn status(state: State<'_, AppState>) -> AppResult<Status> {
     let ml_songs: i64 =
         conn.query_row("SELECT COUNT(*) FROM ml_audio WHERE status = 'ok'", [], |r| r.get(0))?;
     Ok(Status {
+        background_enabled: db::get_setting(&conn, background::ENABLED_SETTING)?.as_deref() != Some("0"),
+        background_last_run: db::get_setting(&conn, background::LAST_RUN_SETTING)?
+            .and_then(|v| serde_json::from_str(&v).ok()),
+        background_task_error: db::get_setting(&conn, "background_task_error")?,
         ml_songs,
         suggestion_stats: sorting::suggestion_stats(&conn)?,
         missing_scopes: match db::get_setting(&conn, "granted_scopes")? {
@@ -157,7 +164,18 @@ async fn sync_library(
     force: bool,
     allow_large: bool,
 ) -> AppResult<SyncSummary> {
+    // Waits out a background run's Liked Songs sync if one is in progress.
+    let _lock = background::sync_lock(&state.db_path).await?;
     sync::sync_library(&app, &state.db, &state.spotify, force, allow_large).await
+}
+
+/// Turns the daily background run on or off (registers or removes the Windows task).
+#[tauri::command]
+async fn set_background_enabled(state: State<'_, AppState>, enabled: bool) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || background::sync_task(enabled))
+        .await
+        .map_err(|e| AppError::msg(e.to_string()))??;
+    db::set_setting(&db::lock(&state.db), background::ENABLED_SETTING, if enabled { "1" } else { "0" })
 }
 
 /// Analyses new songs' audio and lyrics, retrains, and rescores Liked Songs.
@@ -367,22 +385,39 @@ async fn spotify_web_login(app: AppHandle) -> AppResult<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == background::FLAG) {
+        return background::run();
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db_path = dir.join("sorter.db");
+            let app_lock = background::hold_app_lock(&db_path);
             let conn = db::open(&db_path)?;
             let client_id = db::get_setting(&conn, "client_id")?
                 .or_else(|| option_env!("SPOTIFY_CLIENT_ID").map(str::to_owned))
                 .unwrap_or_default();
+            // Re-register the daily task with this exe's path (or keep it removed), off the
+            // startup path; a failure is kept for the app to show.
+            let enabled = db::get_setting(&conn, background::ENABLED_SETTING)?.as_deref() != Some("0");
             let db: Db = Arc::new(Mutex::new(conn));
+            let task_db = db.clone();
+            std::thread::spawn(move || {
+                let error = background::sync_task(enabled).err().map(|e| e.to_string());
+                let conn = db::lock(&task_db);
+                let _ = match error {
+                    Some(e) => db::set_setting(&conn, "background_task_error", &e),
+                    None => db::delete_setting(&conn, "background_task_error"),
+                };
+            });
             app.manage(AppState {
                 spotify: Spotify::new(client_id, db.clone()),
                 db,
                 db_path,
                 vectors: Mutex::new(None),
+                _app_lock: app_lock,
             });
             Ok(())
         })
@@ -393,6 +428,7 @@ pub fn run() {
             cancel_login,
             logout,
             sync_library,
+            set_background_enabled,
             run_ml,
             explore_grow,
             explore_misfits,

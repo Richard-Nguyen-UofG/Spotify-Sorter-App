@@ -38,3 +38,6 @@ ml/.venv
 __pycache__/
 
 ml/.cache
+
+# Notes for Claude Code (local only)
+CLAUDE.md

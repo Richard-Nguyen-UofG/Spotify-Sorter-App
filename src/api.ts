@@ -69,6 +69,11 @@ export interface Status {
   suggestionStats: { songs: number; top1: number; top3: number; top9: number };
   missingScopes: string[];
   cooldownSecs: number | null;
+  /** The daily background run (Liked Songs sync + analysis), via Windows Task Scheduler. */
+  backgroundEnabled: boolean;
+  backgroundLastRun: { at: string; result: 'ok' | 'skipped' | 'error'; summary: string } | null;
+  /** Why registering the daily task with Windows failed, if it did. */
+  backgroundTaskError: string | null;
 }
 
 /** A library song found by an Explore search. */
@@ -116,6 +121,7 @@ export const api = {
   /** `allowLarge` downloads every changed playlist now instead of staying within the request budget. */
   sync: (force = false, allowLarge = false) => invoke<SyncSummary>('sync_library', { force, allowLarge }),
   runMl: () => invoke<void>('run_ml'),
+  setBackgroundEnabled: (enabled: boolean) => invoke<void>('set_background_enabled', { enabled }),
   playlists: () => invoke<Playlist[]>('get_playlists'),
   updatePlaylist: ({ id, kind, mood, pace, description }: Pick<Playlist, 'id' | 'kind' | 'mood' | 'pace' | 'description'>) =>
     invoke<void>('update_playlist', { id, kind, mood, pace, description }),
@@ -150,6 +156,11 @@ export function onSyncProgress(cb: (p: SyncProgress) => void): Promise<UnlistenF
 
 export function onMlProgress(cb: (p: SyncProgress) => void): Promise<UnlistenFn> {
   return listen<SyncProgress>('ml-progress', (e) => cb(e.payload));
+}
+
+/** Fired mid-analysis once Liked Songs have new scores (re-checks may still be running). */
+export function onMlScored(cb: () => void): Promise<UnlistenFn> {
+  return listen('ml-scored', () => cb());
 }
 
 /** Fired when the Spotify sign-in window reaches the web player (signed in). */
