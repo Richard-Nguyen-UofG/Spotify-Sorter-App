@@ -152,6 +152,7 @@ kbd {
 .player-hint { margin-top: 4px; }
 
 .row { display: grid; grid-template-columns: 120px 1fr; gap: 12px; align-items: start; }
+.divider { border: 0; height: 1px; background: var(--border); margin: 6px 0; }
 .label { color: var(--muted); font-size: 0.85rem; padding-top: 6px; font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag { padding: 4px 10px; border-radius: 999px; background: var(--panel-2); color: var(--muted); font-size: 0.85rem; }

@@ -196,12 +196,41 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
   }, [ctx, byId, already]);
 
   const goTo = useCallback((direction: 1 | -1, onlyUnstaged = false) => {
-    if (!current) return;
+    if (!current || sortedQueue.length === 0) return;
     const start = sortedQueue.findIndex((q) => q.track.id === current.track.id);
-    for (let i = start + direction; i >= 0 && i < sortedQueue.length; i += direction) {
-      if (!onlyUnstaged || !sortedQueue[i].staged) {
-        setCurrentId(sortedQueue[i].track.id);
+    if (start === -1) return;
+
+    if (onlyUnstaged) {
+      // 1. Look ahead for the next unstaged song in the specified direction
+      for (let i = start + direction; i >= 0 && i < sortedQueue.length; i += direction) {
+        if (!sortedQueue[i].staged) {
+          setCurrentId(sortedQueue[i].track.id);
+          return;
+        }
+      }
+      // 2. If moving forward and none found ahead, wrap around from the beginning for any skipped unstaged songs
+      if (direction === 1) {
+        for (let i = 0; i < start; i++) {
+          if (!sortedQueue[i].staged) {
+            setCurrentId(sortedQueue[i].track.id);
+            return;
+          }
+        }
+      }
+      // 3. If all songs are staged (e.g. updating an existing staging), advance to the next song
+      const nextIndex = start + direction;
+      if (nextIndex >= 0 && nextIndex < sortedQueue.length) {
+        setCurrentId(sortedQueue[nextIndex].track.id);
         return;
+      } else if (direction === 1 && sortedQueue.length > 1) {
+        // If updating the last song in the queue, wrap around to the first song
+        setCurrentId(sortedQueue[0].track.id);
+        return;
+      }
+    } else {
+      const nextIndex = start + direction;
+      if (nextIndex >= 0 && nextIndex < sortedQueue.length) {
+        setCurrentId(sortedQueue[nextIndex].track.id);
       }
     }
   }, [current, sortedQueue]);
@@ -446,6 +475,8 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
                 {suggestions.map((s, i) => chip(byId.get(s.playlistId), { num: i + 1, hint: s.reasons.join(' · ') }))}
               </div>
             </div>
+
+            <hr className="divider" />
 
             <div className="row">
               <span className="label">Mood × pace</span>
