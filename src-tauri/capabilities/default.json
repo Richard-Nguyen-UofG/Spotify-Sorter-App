@@ -3,5 +3,11 @@
   "identifier": "default",
   "description": "Permissions for the main window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-api-request",
+    "allow-set-token",
+    "allow-open-external",
+    "allow-spotify-web-login"
+  ]
 }

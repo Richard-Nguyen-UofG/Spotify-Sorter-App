@@ -1,0 +1,2 @@
+# src/ is a copy of the Mac mini's web UI (npm run sync-ui); keep it byte-identical.
+src/** text eol=lf

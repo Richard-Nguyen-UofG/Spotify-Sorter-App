@@ -13,7 +13,7 @@
   --danger: #ff6b6b;
   --radius: 10px;
   color-scheme: dark;
-  font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg);
@@ -24,7 +24,7 @@ body { margin: 0; background: var(--bg); }
 h1, h2, h3 { margin: 0; font-weight: 650; }
 h2 { font-size: 1.35rem; }
 h3 { font-size: 1rem; }
-code { background: var(--panel-2); padding: 2px 6px; border-radius: 6px; user-select: all; }
+code { background: var(--panel-2); padding: 2px 6px; border-radius: 6px; user-select: all; word-break: break-all; }
 
 button {
   font: inherit;
@@ -65,10 +65,10 @@ kbd {
 .small { font-size: 0.85rem; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spacer { flex: 1; }
-.splash { display: grid; place-items: center; height: 100vh; color: var(--muted); }
+.splash { display: grid; place-content: center; height: 100vh; color: var(--muted); }
 
 /* ---------- shell ---------- */
-.app { display: flex; flex-direction: column; height: 100vh; }
+.app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 .topbar {
   display: flex; align-items: center; gap: 24px;
   padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
@@ -98,7 +98,7 @@ kbd {
 .content { flex: 1; min-height: 0; }
 
 /* ---------- login ---------- */
-.login { display: grid; place-items: center; height: 100vh; padding: 16px; }
+.login { display: grid; place-items: center; height: 100vh; height: 100dvh; padding: 16px; }
 .login-card { width: min(520px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 32px; display: flex; flex-direction: column; gap: 16px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .steps { margin: 0; padding-left: 20px; line-height: 1.6; color: var(--muted); }
@@ -148,7 +148,9 @@ kbd {
 .song-meta { flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .artists { font-size: 1.05rem; }
 .song-actions { display: flex; flex-direction: column; gap: 6px; }
+.player-wrap { display: flex; flex-direction: column; gap: 6px; }
 .player { width: 100%; height: 80px; border: 0; border-radius: 12px; }
+.player-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .player-hint { margin-top: 4px; }
 
 .row { display: grid; grid-template-columns: 120px 1fr; gap: 12px; align-items: start; }
@@ -280,3 +282,61 @@ button.danger { background: var(--danger); color: #000; }
 .pl-row img { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; }
 .pl-name { display: flex; flex-direction: column; min-width: 0; }
 .desc { width: 100%; }
+
+/* ---------- mobile / iPhone touch overrides ---------- */
+@media (max-width: 760px) {
+  .topbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .brand { font-size: 0.95rem; }
+  .tabs { width: 100%; order: 3; overflow-x: auto; }
+  .tabs button { padding: 7px 10px; white-space: nowrap; }
+  .topbar-right {
+    margin-left: auto;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .api-calls-label, .display-name-label, kbd { display: none; }
+
+  .sort {
+    grid-template-columns: 1fr;
+    grid-template-rows: 170px 1fr auto;
+  }
+  .queue {
+    grid-row: 1;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .card {
+    grid-row: 2;
+    padding: 12px 14px;
+    gap: 10px;
+  }
+  .song-head {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .art { width: 72px; height: 72px; }
+  .song-actions { width: 100%; flex-direction: row; }
+  .row { grid-template-columns: 1fr; gap: 6px; }
+  .label { padding-top: 0; }
+  .chip { min-height: 36px; padding: 6px 12px; }
+  .grid { max-width: 100%; overflow-x: auto; }
+  .cell { min-height: 40px; }
+  .card-foot { flex-wrap: wrap; gap: 8px; }
+  .commit-bar { flex-wrap: wrap; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); }
+
+  .explore-head { padding: 12px 14px; }
+  .explore-controls select, .playlist-picker, .seed-picker { width: 100%; min-width: 0; }
+  .explore-results { padding: 10px 14px; }
+  .result-row { grid-template-columns: 20px 40px 1fr; gap: 8px; }
+  .fit, .reason { grid-column: 2 / -1; }
+
+  .playlists { padding: 12px 14px; }
+  .playlists-head { flex-direction: column; align-items: stretch; gap: 10px; }
+  .search { margin-left: 0; width: 100%; }
+  .pl-row { grid-template-columns: 40px 1fr; }
+  .pl-row select, .pl-row .desc { grid-column: 1 / -1; }
+}

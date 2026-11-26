@@ -313,6 +313,14 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
       <div className="empty">
         <h2>Liked Songs is empty</h2>
         <p className="muted">Nothing to sort. Like some songs in Spotify, then hit Sync.</p>
+        {/* Committing the last song empties the queue; the commit must still be undoable. */}
+        {canRevert && (
+          <div>
+            <button className="ghost" onClick={revert} disabled={busy}>
+              {busy ? 'Working…' : confirmRevert ? 'Click again to undo last commit' : 'Undo last commit'}
+            </button>
+          </div>
+        )}
       </div>
     );
   }

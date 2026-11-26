@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, errorText, isLoginError, onMlProgress, onMlScored, onSyncProgress,
+  api, errorText, isAuthRequired, isLoginError, onMlProgress, onMlScored, onSyncProgress,
   type Playlist, type QueueItem, type Status, type SyncProgress,
 } from './api';
 import Login from './views/Login';
@@ -12,6 +12,8 @@ type Tab = 'sort' | 'explore' | 'playlists';
 
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [needsServiceToken, setNeedsServiceToken] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [tab, setTab] = useState<Tab>('sort');
@@ -26,9 +28,15 @@ export default function App() {
 
   const refreshStatus = useCallback(async () => {
     try {
-      setStatus(await api.status());
+      const s = await api.status();
+      setStatus(s);
+      setNeedsServiceToken(false);
     } catch (e) {
-      setError(errorText(e));
+      if (isAuthRequired(e)) {
+        setNeedsServiceToken(true);
+      } else {
+        setError(errorText(e));
+      }
     }
   }, []);
 
@@ -39,12 +47,14 @@ export default function App() {
   }, []);
 
   const reportError = useCallback((e: unknown) => {
+    if (isAuthRequired(e)) {
+      setNeedsServiceToken(true);
+      return;
+    }
     setError(errorText(e).replace(/^NOT_LOGGED_IN: /, ''));
     if (isLoginError(e)) void refreshStatus();
   }, [refreshStatus]);
 
-  // Audio/lyrics analysis of new songs; runs after each sync when ml/ is set up.
-  // A change made while an analysis is running gets its own run once that one finishes.
   const mlRerun = useRef(false);
   const runMlRef = useRef<() => Promise<void>>(async () => {});
   const runMl = useCallback(async () => {
@@ -56,8 +66,6 @@ export default function App() {
     }
     setMlRunning(true);
     try {
-      // Suggestions reload on the mid-run 'ml-scored' event, not here: the re-checks after it
-      // don't change them, and reloading clears what's ticked for the current song.
       await api.runMl();
     } catch (e) {
       reportError(e);
@@ -73,7 +81,6 @@ export default function App() {
   }, [refreshStatus, reportError]);
   runMlRef.current = runMl;
 
-  // Category edits come in bursts; recompute sound-alike scores once, shortly after the last one.
   const categoryTimer = useRef<number | null>(null);
   const onCategoriesChanged = useCallback(() => {
     if (categoryTimer.current) clearTimeout(categoryTimer.current);
@@ -126,8 +133,6 @@ export default function App() {
   const ready = !!status?.loggedIn && !!status.hasClientId;
   useEffect(() => {
     if (!ready) return;
-    // Show what's cached right away, then catch up with Spotify (unless it asked for a pause:
-    // a request during the pause would restart its timer).
     void loadData().catch(reportError).then(async () => {
       const s = await api.status().catch(() => null);
       if (s?.cooldownSecs) {
@@ -144,7 +149,45 @@ export default function App() {
   );
   const pendingQueue = queue.filter((q) => !q.staged).length;
 
-  if (!status) return <div className="splash">Loading…</div>;
+  const submitToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api.authenticate(tokenInput.trim());
+      setTokenInput('');
+      await refreshStatus();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  };
+
+  if (needsServiceToken) {
+    return (
+      <div className="login">
+        <form className="login-card" onSubmit={submitToken}>
+          <h1>Spotify Sorter</h1>
+          <p className="muted">Enter the Mac mini service bearer token (`spotify-sorter-srv token`) to connect.</p>
+          <label className="field">
+            <span>Service token</span>
+            <input type="password" value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} placeholder="Bearer token" />
+          </label>
+          <button type="submit" disabled={!tokenInput.trim()}>Connect</button>
+          {error && <p className="error-text">{error}</p>}
+        </form>
+      </div>
+    );
+  }
+
+  if (!status) {
+    return (
+      <div className="splash">
+        <div style={{ textAlign: 'center', padding: 24 }}>
+          <p>{error ? `Could not reach Spotify Sorter service: ${error}` : 'Connecting to Spotify Sorter service…'}</p>
+          {error && <button className="ghost" onClick={() => { setError(null); void refreshStatus(); }}>Retry</button>}
+        </div>
+      </div>
+    );
+  }
   if (!ready) return <Login status={status} onChanged={refreshStatus} />;
 
   const logout = async () => {
@@ -164,9 +207,8 @@ export default function App() {
   const backgroundProblem = status.backgroundEnabled
     && (!!status.backgroundTaskError || lastRun?.result === 'error' || !!lastRun?.summary.includes('not synced'));
   const backgroundTitle = [
-    'Every day around 1 PM (or when the PC is next on and plugged in), syncs Liked Songs and looks up '
-      + 'new songs’ audio, lyrics and genres, so they’re ready when you sort.',
-    status.backgroundTaskError && `Couldn't set it up with Windows: ${status.backgroundTaskError}`,
+    'Every day around 1 PM on the Mac mini, syncs Liked Songs and looks up new songs’ audio, lyrics and genres.',
+    status.backgroundTaskError && `Error: ${status.backgroundTaskError}`,
     lastRun ? `Last run ${new Date(lastRun.at).toLocaleString()} (${lastRun.result}): ${lastRun.summary}` : 'Hasn’t run yet.',
     `Click to turn ${status.backgroundEnabled ? 'off' : 'on'}.`,
   ].filter(Boolean).join('\n\n');
@@ -206,14 +248,14 @@ export default function App() {
           <button className="ghost small" onClick={() => void toggleBackground()} title={backgroundTitle}>
             Daily sync: {status.backgroundEnabled ? 'on' : 'off'}{backgroundProblem ? ' ⚠' : ''}
           </button>
-          <span className="muted small" title="Spotify Web API requests made by this app today">
+          <span className="muted small api-calls-label" title="Spotify Web API requests made today">
             {status.apiCallsToday} API calls today
           </span>
           <button className="ghost" onClick={() => sync(false)} disabled={syncing}
             title="Check Spotify for changes (only changed playlists are downloaded)">
             {syncing ? 'Syncing…' : 'Sync'}
           </button>
-          <span className="muted small">{status.displayName}</span>
+          <span className="muted small display-name-label">{status.displayName}</span>
           <button className="ghost" onClick={logout}>Log out</button>
         </div>
       </header>
@@ -249,7 +291,7 @@ export default function App() {
         <div className="banner warn">
           <span>
             Spotify hasn't granted all the permissions this version needs ({status.missingScopes.join(', ')}).
-            Reconnect once to approve them; your data stays as it is.
+            Reconnect once on the Mac mini to approve them; your data stays as it is.
           </span>
           <button className="small" onClick={logout}>Reconnect</button>
         </div>
@@ -257,8 +299,7 @@ export default function App() {
       {tab === 'sort' && unsortedCount > 0 && (
         <div className="banner warn">
           <span>
-            {unsortedCount} playlist{unsortedCount === 1 ? ' has' : 's have'} no category yet. Spotify doesn't share
-            folders, so tell the app which are vibe, exercise or idea playlists once and suggestions get much better.
+            {unsortedCount} playlist{unsortedCount === 1 ? ' has' : 's have'} no category yet. Tell the app which are vibe, exercise or idea playlists once and suggestions get much better.
           </span>
           <button className="small" onClick={() => setTab('playlists')}>Set up playlists</button>
         </div>

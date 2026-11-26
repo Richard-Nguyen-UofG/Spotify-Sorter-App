@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "sync-ui": "node scripts/sync-ui.js",
     "test": "node scripts/test.js",
     "tauri": "node scripts/tauri.js",
     "app": "node scripts/tauri.js dev",

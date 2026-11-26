@@ -1,10 +1,20 @@
-import { useState } from 'react';
-import { api, errorText, type Status } from '../api';
+import { useEffect, useState } from 'react';
+import { api, errorText, onLoginComplete, type Status } from '../api';
 
 export default function Login({ status, onChanged }: { status: Status; onChanged: () => Promise<void> }) {
   const [clientId, setClientId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const off = onLoginComplete(() => {
+      setBusy(false);
+      setAuthUrl(null);
+      void onChanged();
+    });
+    return () => void off.then((fn) => fn());
+  }, [onChanged]);
 
   const saveClientId = async () => {
     setError(null);
@@ -20,13 +30,19 @@ export default function Login({ status, onChanged }: { status: Status; onChanged
     setBusy(true);
     setError(null);
     try {
-      await api.login();
-      await onChanged();
+      const { authUrl: url } = await api.loginStart();
+      setAuthUrl(url);
+      await api.openExternal(url);
     } catch (e) {
-      setError(errorText(e));
-    } finally {
       setBusy(false);
+      setError(errorText(e));
     }
+  };
+
+  const cancel = async () => {
+    setBusy(false);
+    setAuthUrl(null);
+    await api.cancelLogin().catch(() => {});
   };
 
   return (
@@ -35,7 +51,16 @@ export default function Login({ status, onChanged }: { status: Status; onChanged
         <h1>Spotify Sorter</h1>
         <p className="muted">File your finished Liked Songs into the right playlists, then unlike them in one go.</p>
 
-        {!status.hasClientId ? (
+        {api.isNativeiOS() ? (
+          // The sign-in redirects to 127.0.0.1, which on the phone isn't the Mac mini.
+          <>
+            <p>
+              The Mac mini isn't signed in to Spotify. Sign in once from a computer: open the Spotify Sorter
+              page there (see the setup notes), then come back and reload.
+            </p>
+            <button className="ghost" onClick={() => void onChanged()}>Check again</button>
+          </>
+        ) : !status.hasClientId ? (
           <>
             <label className="field">
               <span>Spotify Client ID</span>
@@ -47,24 +72,26 @@ export default function Login({ status, onChanged }: { status: Status; onChanged
           <>
             <ol className="steps">
               <li>
-                In your app on the Spotify Developer Dashboard (developer.spotify.com/dashboard),
-                add this Redirect URI: <code>{status.redirectUri}</code>
+                In your Spotify Developer Dashboard app, make sure this Redirect URI is saved: <code>{status.redirectUri}</code>
               </li>
-              <li>Click Connect. Your browser opens Spotify's login; approve it and come back here.</li>
+              <li>
+                Click Connect in a browser on the Mac mini (or one with SSH forwards to ports 8899 and 8898), approve Spotify's page, and the service keeps the login.
+              </li>
             </ol>
             {busy ? (
               <div className="login-wait">
-                <span className="muted">Waiting for you to approve in the browser…</span>
-                <button className="ghost" onClick={() => api.cancelLogin()}>Cancel</button>
+                <span className="muted">Waiting for callback on {status.redirectUri}…</span>
+                <button className="ghost" onClick={cancel}>Cancel</button>
               </div>
             ) : (
               <button onClick={login}>Connect with Spotify</button>
             )}
-            <p className="muted small">
-              If Spotify shows <strong>redirect_uri: Not matching configuration</strong>, the Redirect URI above isn't
-              saved in your dashboard yet. Add it exactly as shown, click Save at the bottom of the settings page,
-              then try again.
-            </p>
+            {authUrl && (
+              <p className="muted small">
+                If no browser opened automatically, open this link on the Mac mini:{' '}
+                <code>{authUrl}</code>
+              </p>
+            )}
           </>
         )}
         {error && <p className="error-text">{error}</p>}

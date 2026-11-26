@@ -1,107 +1,59 @@
-# Spotify Sorter
+# Spotify Sorter (desktop shell)
 
-A Windows desktop app for a weekly Liked Songs routine: go through the songs you've finished
-listening to, file each one into the right playlists, and unlike it — in one batch, with undo.
+A Windows window onto the Spotify Sorter service on the Mac mini, for a weekly Liked Songs
+routine: file each finished song into the right playlists and unlike it, in one batch, with undo.
 
-Built with [Tauri 2](https://tauri.app) (Rust backend, React + TypeScript UI). Your library is
-mirrored into a local SQLite database, so the app only talks to Spotify when something changed.
+Built with [Tauri 2](https://tauri.app). The service (in the iOS-Super-App repo,
+`Services/SpotifySorter`, design in `docs/modules/SPOTIFY-SORTER.md`) holds the database, the
+Spotify login, syncing, the daily job and the audio/lyrics analysis. This app has none of them:
+it needs the Mac mini to be reachable.
 
-## How filing works
+## Where the code is
 
-- **Defaults:** the current semester playlist (from the date you liked the song; Winter = Jan–Apr,
-  Summer = May–Aug, Fall = Sep–Dec) and Internal are ticked automatically.
-- **Automatic extras:** Skimmed Internal when a song earns any real playlist, the matching pool when
-  you pick a vibe playlist, and the all-time Gold playlist when you pick a year's Gold.
-- **Suggestions:** playlists where the song's artists already appear, plus a mood × pace grid that
-  narrows the vibe playlists to a handful.
-- **Staging:** decisions stay local until you click **Commit**, which sends one request per playlist
-  and unlikes in batches. **Undo last commit** reverses the most recent commit.
+| Folder | What |
+|---|---|
+| `src/` | A copy of the service's web UI. **Never edit it here**; change it on the Mac and re-copy |
+| `desktop/` | The desktop entry and the `window.__superWeb` bridge the UI expects |
+| `src-tauri/` | The commands behind the bridge: HTTP, events, token, links, Spotify web sign-in |
 
-Spotify's API doesn't expose folders, so the **Playlists** tab maps each playlist to a category once
-(vibe with mood and pace, pool, exercise, random idea, semester, Gold, archived, memory, ignore).
+`npm run sync-ui` replaces `src/` with
+`mac-mini:GitHub/SuperHub/iOS-Super-App/Services/SpotifySorter/web/src` (the working tree, over
+SSH; set `SPOTIFY_SORTER_UI` to copy from elsewhere). Then rebuild.
 
 ## Setup
 
 1. Install [Rust](https://rustup.rs) and Node.js 20+.
-2. In your app on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), select
-   **Web API** and add the redirect URI `http://127.0.0.1:8898/callback`.
-3. Put your Client ID in `.env.local` at the repo root:
-   ```
-   VITE_SPOTIFY_CLIENT_ID=your_client_id
-   ```
-   (or enter it on the app's login screen).
-4. `npm install`
-
-## Running
+2. `npm install`
+3. `npm run package`, then run the installer in `src-tauri/target/release/bundle/nsis`.
+4. On first launch, paste the service token (`spotify-sorter-srv token` on the Mac mini).
 
 | Command | What it does |
 |---|---|
-| `npm run app` | Runs the app in development mode |
-| `npm run package` | Builds a Windows installer into `src-tauri/target/release/bundle/nsis` |
+| `npm run app` | Runs the app in development mode (talks to the real service) |
+| `npm run package` | Builds the Windows installer |
+| `npm run sync-ui` | Re-copies the shared UI from the Mac mini |
 | `npm run typecheck` | Type-checks the frontend |
-| `cd src-tauri && cargo test` | Runs the Rust tests |
+| `npm test` | Runs the Rust tests |
 
-Data lives in `%APPDATA%\com.richardnguyen.spotifysorter\sorter.db`; the Spotify login is stored in
-Windows Credential Manager.
+## How it talks to the service
 
-## Audio, lyrics and genre suggestions (optional)
+- Addresses: `http://192.168.2.80:8899`, then `http://richards-mac-mini.tail3bb0f5.ts.net:8899`
+  (needs Tailscale on this PC when away from home).
+- The token is kept in Windows Credential Manager (`spotify-sorter`, `service_token`).
+- Writes change the real Spotify library, so each is sent exactly once, to an address whose
+  `/api/health` just answered, with a 2-hour timeout. Only reads try the other address. A write
+  whose answer was lost may have happened.
+- Progress arrives over `GET /api/events`, which reconnects by itself.
 
-`ml/sorter_ml.py` suggests playlists from what a song sounds like, what it's about, and its
-artists' genres:
+## Spotify sign-ins
 
-- **Audio:** each song's 30 s Deezer preview (looked up by ISRC) is embedded with
-  [MERT-v1-95M](https://huggingface.co/m-a-p/MERT-v1-95M) (one middle layer, averaged over the
-  clip) on the GPU. Previews are decoded in memory and discarded; only the embedding is stored.
-  Changing the audio model re-analyses every song automatically.
-- **Lyrics:** fetched from [LRCLIB](https://lrclib.net) (one request at a time, 1 per second, as its API guidelines ask) and
-  embedded with a multilingual sentence model.
-- **Artist genres:** looked up on [MusicBrainz](https://musicbrainz.org) (via its link to the
-  artist's Spotify page, else an unambiguous exact-name match; 1 request/s), using curated genres
-  plus the top community tags. Only tags shared by 5+ of your kept songs are used. Spotify no
-  longer returns artist genres to Development Mode apps.
-- **Sound-alikes:** each song's audio, lyrics (equal weight) and genres (0.6×) form one vector.
-  For each Liked Song, the 120 most similar kept songs vote for the playlists they're in. The app
-  blends that with artist history (history weighted 2×).
+- The **service's** sign-in (about every six months) is done on the Mac mini or through SSH:
+  `ssh -L 8899:127.0.0.1:8899 -L 8898:127.0.0.1:8898 mac-mini`, then `http://localhost:8899`.
+- **Only 30 s previews? Sign in once** (under the player) signs this app's own browser storage in
+  to Spotify, so the embedded player plays full songs.
 
-How well it does, on the author's library. Each song is predicted only from songs filed before
-its quarter (last 8 quarters, 474 songs going into playlists that already existed) and judged on
-the vibe playlists picked when it was first sorted (later backfills don't count):
+## Before the move
 
-| | Top pick right | Right one in top 3 | Among the 9 suggested vibes |
-|---|---|---|---|
-| MERT audio + lyrics + artist history | 40% | 64% | 84% |
-| **+ MusicBrainz genres (current)** | **43%** | **68%** | **86%** |
-
-(With 31 vibe playlists and usually one right answer, chance is ~3% for the top pick.)
-
-Also tried and not adopted, each no better than the baseline on this test: CLAP audio (MERT beat
-it by ~5 points on a random split), MERT-v1-330M and other layers, CLAP and MERT combined, Qwen3-4B
-lyric labels (mood, themes), weighting recent filings more, a learned similarity metric, a trained
-linear model, mood/pace prediction, and several weighting tweaks. Leaving pools, exercise and
-Random Ideas out of the Suggested row raised vibe picks among the chips from 63% to 77%.
-
-The app runs it after each sync (only new songs need downloading) and from **Analyse audio** in the
-top bar. Local files are never synced, so they're never analysed.
-
-Setup (Windows, NVIDIA GPU; CPU works but is slower):
-
-```
-py -3.10 -m venv ml/.venv
-ml/.venv/Scripts/python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
-ml/.venv/Scripts/python -m pip install -r ml/requirements.txt
-```
-
-`ml/.venv/Scripts/python ml/sorter_ml.py eval` prints a cross-validated report comparing the model
-with artist-history suggestions.
-
-## Spotify API notes
-
-The client targets the February 2026 Development Mode API (`/playlists/{id}/items`, `/me/library`,
-search capped at 10 results, no batch track/artist lookups). Requests are paced, retried on short
-rate limits, and counted per day (shown in the top bar). Refresh tokens expire after six months,
-after which the app asks you to log in again.
-
-## Legacy web app
-
-The original Vite web app (Analyzer, Harmonic Flow, Deep Cuts, Musicae acoustic data) was removed;
-it's in git history at commit `67a80b5` (`git checkout 67a80b5 -- legacy` restores it).
+Up to commit `812bf3a` this was a standalone app with its own SQLite database, Spotify client,
+daily Task Scheduler task and Python analysis. Its database is left in
+`%APPDATA%\com.richardnguyen.spotifysorter\sorter.db` as a backup.

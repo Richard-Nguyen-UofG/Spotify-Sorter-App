@@ -1,5 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+export type UnlistenFn = () => void;
 
 export type Kind =
   | 'semester' | 'internal' | 'skimmed' | 'gold' | 'gold_all'
@@ -49,7 +48,6 @@ export interface TrackContext {
   semester: DatedTarget;
   gold: DatedTarget;
   suggestions: Suggestion[];
-  /** Whether sound-alike scores from the audio/lyrics analysis went into the suggestions. */
   audioAnalysed: boolean;
 }
 
@@ -65,36 +63,26 @@ export interface Status {
   mlRunning: boolean;
   mlTrainedAt: string | null;
   mlSongs: number;
-  /** Real-use accuracy of the Suggested vibes row on committed songs where a vibe was picked. */
   suggestionStats: { songs: number; top1: number; top3: number; top9: number };
   missingScopes: string[];
   cooldownSecs: number | null;
-  /** The daily background run (Liked Songs sync + analysis), via Windows Task Scheduler. */
   backgroundEnabled: boolean;
   backgroundLastRun: { at: string; result: 'ok' | 'skipped' | 'error'; summary: string } | null;
-  /** Why registering the daily task with Windows failed, if it did. */
   backgroundTaskError: string | null;
 }
 
-/** A library song found by an Explore search. */
 export interface Match {
   track: Track;
-  /** Ranking score within its group (only comparable inside one search). */
   score: number;
-  /** "artist": shares artists with the seeds; "sound": other artists, by sound; "misfit": least typical. */
   group: 'artist' | 'sound' | 'misfit';
-  /** Why it's listed, e.g. "3 of 5 songs by Cafuné are in this playlist". */
   reason: string;
 }
 
-/** A song taken from Explore's results and where it sat in them, logged for later review. */
 export interface ExplorePick {
   trackId: string;
   mode: 'grow' | 'misfits' | 'seeds';
-  /** The playlist searched, or the seed song IDs as JSON. */
   source: string | null;
   group: Match['group'];
-  /** 1-based position within its group. */
   rank: number;
   groupSize: number;
 }
@@ -104,7 +92,6 @@ export interface SyncSummary {
   playlists: number;
   playlistsDownloaded: number;
   playlistsToppedUp: number;
-  /** Changed playlists left for a later sync to stay within the request budget. */
   playlistsDeferred: number;
   deferredRequests: number;
   liked: number;
@@ -112,67 +99,227 @@ export interface SyncSummary {
 }
 export interface CommitSummary { songs: number; additions: number; unliked: number }
 
+export interface ConnectDevice {
+  id: string;
+  name: string;
+  type: string;
+  isActive: boolean;
+  volumePercent: number | null;
+}
+
+export interface PlayResult {
+  started: boolean;
+  deviceName: string;
+  message: string;
+}
+
+interface SuperWebBridge {
+  isNativeiOS: boolean;
+  request(method: string, path: string, body?: string): Promise<{ status: number; body: string }>;
+  openExternal(url: string): Promise<void>;
+  onEvent(name: string, cb: (payload: unknown) => void): () => void;
+  /** Desktop shell only: keeps the service token (there is no cookie session there). */
+  setToken?(token: string): Promise<void>;
+  /** Desktop shell only: signs the shell's browser storage in to Spotify, so embeds play full songs.
+   * Emits `spotify-web-login` when done. */
+  webLogin?(): Promise<void>;
+}
+
+declare global {
+  interface Window {
+    __superWeb?: SuperWebBridge;
+  }
+}
+
+export class AuthRequiredError extends Error {
+  constructor(message = 'AUTH_REQUIRED: Service token needed') {
+    super(message);
+  }
+}
+
+let sharedEventSource: EventSource | null = null;
+const sseListeners = new Map<string, Set<(payload: unknown) => void>>();
+
+function ensureEventSource() {
+  if (window.__superWeb || sharedEventSource) return;
+  const es = new EventSource('/api/events');
+  sharedEventSource = es;
+  for (const evt of ['sync-progress', 'ml-progress', 'ml-scored', 'login-complete']) {
+    es.addEventListener(evt, (e: MessageEvent) => {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(e.data);
+      } catch {
+        parsed = e.data;
+      }
+      const handlers = sseListeners.get(evt);
+      if (handlers) {
+        handlers.forEach((fn) => fn(parsed));
+      }
+    });
+  }
+  es.onerror = () => {
+    // EventSource reconnects by itself after a dropped connection. It gives up
+    // for good on an HTTP error (a lapsed session): then open a new one later.
+    if (es.readyState === EventSource.CLOSED) sharedEventSource = null;
+  };
+}
+
+function subscribe(name: string, cb: (payload: unknown) => void): Promise<UnlistenFn> {
+  if (window.__superWeb) {
+    const off = window.__superWeb.onEvent(name, cb);
+    return Promise.resolve(off);
+  }
+  let set = sseListeners.get(name);
+  if (!set) {
+    set = new Set();
+    sseListeners.set(name, set);
+  }
+  set.add(cb);
+  ensureEventSource();
+  return Promise.resolve(() => {
+    set?.delete(cb);
+  });
+}
+
+async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  let status: number;
+  let text: string;
+
+  if (window.__superWeb) {
+    const res = await window.__superWeb.request(method, path, payload);
+    status = res.status;
+    text = res.body;
+  } else {
+    const res = await fetch(path, {
+      method,
+      headers: payload ? { 'Content-Type': 'application/json' } : undefined,
+      body: payload,
+      credentials: 'same-origin',
+    });
+    status = res.status;
+    text = await res.text();
+  }
+
+  let parsed: Record<string, unknown> | null = null;
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (status === 401) {
+    throw new AuthRequiredError((parsed?.error as string) || 'Service token required');
+  }
+  if (status < 200 || status >= 300) {
+    const msg = (parsed?.error as string) || text || `HTTP ${status}`;
+    throw new Error(msg);
+  }
+  return (parsed as unknown as T) ?? (undefined as T);
+}
+
 export const api = {
-  status: () => invoke<Status>('status'),
-  setClientId: (clientId: string) => invoke<void>('set_client_id', { clientId }),
-  login: () => invoke<void>('login'),
-  cancelLogin: () => invoke<void>('cancel_login'),
-  logout: () => invoke<void>('logout'),
-  /** `allowLarge` downloads every changed playlist now instead of staying within the request budget. */
-  sync: (force = false, allowLarge = false) => invoke<SyncSummary>('sync_library', { force, allowLarge }),
-  runMl: () => invoke<void>('run_ml'),
-  setBackgroundEnabled: (enabled: boolean) => invoke<void>('set_background_enabled', { enabled }),
-  playlists: () => invoke<Playlist[]>('get_playlists'),
+  isNativeiOS: () => !!window.__superWeb?.isNativeiOS,
+  authenticate: async (token: string) => {
+    if (window.__superWeb?.setToken) {
+      await window.__superWeb.setToken(token);
+      return;
+    }
+    await req<{ ok: boolean }>('POST', '/api/auth/session', { token });
+    ensureEventSource();
+  },
+  canWebLogin: () => !!window.__superWeb?.webLogin,
+  webLogin: async () => window.__superWeb?.webLogin?.(),
+  openExternal: async (url: string) => {
+    if (window.__superWeb) {
+      await window.__superWeb.openExternal(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  },
+  status: () => req<Status>('GET', '/api/status'),
+  setClientId: (clientId: string) => req<void>('POST', '/api/client-id', { clientId }),
+  loginStart: () => req<{ authUrl: string }>('POST', '/api/login/start'),
+  cancelLogin: () => req<void>('POST', '/api/login/cancel'),
+  logout: () => req<void>('POST', '/api/logout'),
+  sync: (force = false, allowLarge = false) =>
+    req<SyncSummary>('POST', '/api/sync', { force, allowLarge }),
+  runMl: () => req<void>('POST', '/api/ml/run'),
+  setBackgroundEnabled: (enabled: boolean) => req<void>('POST', '/api/background', { enabled }),
+  playlists: () => req<Playlist[]>('GET', '/api/playlists'),
   updatePlaylist: ({ id, kind, mood, pace, description }: Pick<Playlist, 'id' | 'kind' | 'mood' | 'pace' | 'description'>) =>
-    invoke<void>('update_playlist', { id, kind, mood, pace, description }),
-  queue: () => invoke<QueueItem[]>('get_queue'),
-  context: (trackId: string) => invoke<TrackContext>('get_track_context', { trackId }),
-  /** `shown`: the Suggested vibes in order, logged next to the picks to measure real-use accuracy. */
+    req<void>('PUT', `/api/playlists/${encodeURIComponent(id)}`, { kind, mood, pace, description }),
+  queue: () => req<QueueItem[]>('GET', '/api/queue'),
+  context: (trackId: string) => req<TrackContext>('GET', `/api/tracks/${encodeURIComponent(trackId)}/context`),
   stage: (trackId: string, playlistIds: string[], unlike: boolean, shown: string[], audioAnalysed: boolean) =>
-    invoke<void>('stage', { trackId, playlistIds, unlike, shown, audioAnalysed }),
-  unstage: (trackId: string) => invoke<void>('unstage', { trackId }),
-  commit: () => invoke<CommitSummary>('commit'),
-  revertLastCommit: () => invoke<CommitSummary>('revert_last_commit'),
-  openInSpotify: (uri: string) => invoke<void>('open_in_spotify', { uri }),
-  /** Spotify's sign-in page in an app window, so the player embeds play full songs. */
-  spotifyWebLogin: () => invoke<void>('spotify_web_login'),
+    req<void>('POST', '/api/stage', { trackId, playlistIds, unlike, shown, audioAnalysed }),
+  unstage: (trackId: string) => req<void>('DELETE', `/api/stage/${encodeURIComponent(trackId)}`),
+  commit: () => req<CommitSummary>('POST', '/api/commit'),
+  revertLastCommit: () => req<CommitSummary>('POST', '/api/revert-last-commit'),
+  openInSpotify: async (uri: string) => {
+    if (!uri.startsWith('spotify:')) throw new Error('Not a Spotify URI');
+    if (window.__superWeb) {
+      await window.__superWeb.openExternal(uri);
+    } else {
+      const parts = uri.split(':');
+      const webUrl = parts.length === 3 ? `https://open.spotify.com/${parts[1]}/${parts[2]}` : uri;
+      window.open(webUrl, '_blank', 'noopener,noreferrer');
+    }
+  },
+  devices: () => req<ConnectDevice[]>('GET', '/api/devices'),
+  playTrack: (uri: string, deviceId?: string) =>
+    req<PlayResult>('POST', '/api/play', { uri, deviceId: deviceId ?? '' }),
   exploreGrow: (playlistId: string, includeInternal: boolean) =>
-    invoke<Match[]>('explore_grow', { playlistId, includeInternal }),
-  exploreMisfits: (playlistId: string) => invoke<Match[]>('explore_misfits', { playlistId }),
+    req<Match[]>('POST', '/api/explore/grow', { playlistId, includeInternal }),
+  exploreMisfits: (playlistId: string) => req<Match[]>('POST', '/api/explore/misfits', { playlistId }),
   exploreSimilar: (trackIds: string[], includeInternal: boolean) =>
-    invoke<Match[]>('explore_similar', { trackIds, includeInternal }),
-  searchLibrary: (query: string) => invoke<Track[]>('search_library', { query }),
-  addTracks: (playlistId: string, trackIds: string[], picks?: ExplorePick[]) =>
-    invoke<number>('add_tracks', { playlistId, trackIds, picks }),
-  removeTracks: (playlistId: string, trackIds: string[], picks?: ExplorePick[]) =>
-    invoke<number>('remove_tracks', { playlistId, trackIds, picks }),
-  createPlaylist: (name: string, trackIds: string[], picks?: ExplorePick[]) =>
-    invoke<string>('create_playlist', { name, trackIds, picks }),
+    req<Match[]>('POST', '/api/explore/similar', { trackIds, includeInternal }),
+  searchLibrary: (query: string) => req<Track[]>('GET', `/api/search?query=${encodeURIComponent(query)}`),
+  addTracks: async (playlistId: string, trackIds: string[], picks?: ExplorePick[]) => {
+    const r = await req<{ count: number }>('POST', `/api/playlists/${encodeURIComponent(playlistId)}/tracks`, { trackIds, picks });
+    return r.count;
+  },
+  removeTracks: async (playlistId: string, trackIds: string[], picks?: ExplorePick[]) => {
+    const r = await req<{ count: number }>('DELETE', `/api/playlists/${encodeURIComponent(playlistId)}/tracks`, { trackIds, picks });
+    return r.count;
+  },
+  createPlaylist: async (name: string, trackIds: string[], picks?: ExplorePick[]) => {
+    const r = await req<{ id: string }>('POST', '/api/playlists', { name, trackIds, picks });
+    return r.id;
+  },
 };
 
 export function onSyncProgress(cb: (p: SyncProgress) => void): Promise<UnlistenFn> {
-  return listen<SyncProgress>('sync-progress', (e) => cb(e.payload));
+  return subscribe('sync-progress', (p) => cb(p as SyncProgress));
 }
 
 export function onMlProgress(cb: (p: SyncProgress) => void): Promise<UnlistenFn> {
-  return listen<SyncProgress>('ml-progress', (e) => cb(e.payload));
+  return subscribe('ml-progress', (p) => cb(p as SyncProgress));
 }
 
-/** Fired mid-analysis once Liked Songs have new scores (re-checks may still be running). */
 export function onMlScored(cb: () => void): Promise<UnlistenFn> {
-  return listen('ml-scored', () => cb());
+  return subscribe('ml-scored', () => cb());
 }
 
-/** Fired when the Spotify sign-in window reaches the web player (signed in). */
-export function onSpotifyWebLogin(cb: () => void): Promise<UnlistenFn> {
-  return listen('spotify-web-login', () => cb());
+export function onWebLogin(cb: () => void): Promise<UnlistenFn> {
+  return subscribe('spotify-web-login', () => cb());
 }
 
-/** Errors from Rust arrive as strings; login expiry is tagged so the UI can react. */
+export function onLoginComplete(cb: () => void): Promise<UnlistenFn> {
+  return subscribe('login-complete', () => cb());
+}
+
 export function errorText(err: unknown): string {
   return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 }
 
 export function isLoginError(err: unknown): boolean {
   return errorText(err).startsWith('NOT_LOGGED_IN');
+}
+
+export function isAuthRequired(err: unknown): boolean {
+  return err instanceof AuthRequiredError;
 }
