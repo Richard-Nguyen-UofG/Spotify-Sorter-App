@@ -397,9 +397,10 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
   const chipState = (id: string) =>
     already.has(id) ? 'already' : final.has(id) ? (auto.has(id) && !sel.picked.has(id) ? 'auto' : 'on') : 'off';
 
-  const chip = (p: Playlist | undefined, extra?: { num?: number; hint?: string }) =>
+  const chip = (p: Playlist | undefined, extra?: { num?: number; hint?: string; fit?: number }) =>
     p && (
-      <Chip key={p.id} playlist={p} state={chipState(p.id)} onClick={() => flip(p.id)} num={extra?.num} hint={extra?.hint} />
+      <Chip key={p.id} playlist={p} state={chipState(p.id)} onClick={() => flip(p.id)} num={extra?.num} hint={extra?.hint}
+        fit={extra?.fit} />
     );
 
   const ofKind = (kind: Playlist['kind']) => playlists.filter((p) => p.kind === kind);
@@ -446,135 +447,144 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
       <section className="card">
         {track && ctx && (
           <>
-            <div className="song-head">
-              {track.imageUrl && <img className="art" src={track.imageUrl} alt="" />}
-              <div className="song-meta">
-                <h2>{track.name}</h2>
-                <div className="artists">{track.artists.map((a) => a.name).join(', ')}</div>
-                <div className="muted small">
-                  {track.album}{track.releaseDate ? ` · ${track.releaseDate.slice(0, 4)}` : ''}
+            <div className="card-cols">
+              <div className="card-song">
+                <div className="song-head">
+                  {track.imageUrl && <img className="art" src={track.imageUrl} alt="" />}
+                  <div className="song-meta">
+                    <h2>{track.name}</h2>
+                    <div className="artists">{track.artists.map((a) => a.name).join(', ')}</div>
+                    <div className="muted small">
+                      {track.album}{track.releaseDate ? ` · ${track.releaseDate.slice(0, 4)}` : ''}
+                    </div>
+                    <div className="small">
+                      Liked {formatDate(current!.likedAt)} → <strong>{ctx.semester.name}</strong>
+                      {previousSemesters.length > 0 && (
+                        <span className="muted"> · first filed in {previousSemesters.map((p) => p.name).join(', ')}</span>
+                      )}
+                    </div>
+                    {!ctx.audioAnalysed && (
+                      <div className="small muted">
+                        Suggestions use artist history only. No audio analysis for this song yet.
+                      </div>
+                    )}
+                  </div>
+                  <div className="song-actions">
+                    <button className="ghost small" onClick={() => api.openInSpotify(track.uri).catch(onError)}>Open in Spotify</button>
+                    <button className="ghost small" onClick={() => setShowPlayer((v) => !v)}>{showPlayer ? 'Hide' : 'Show'} player (P)</button>
+                  </div>
                 </div>
-                <div className="small">
-                  Liked {formatDate(current!.likedAt)} → <strong>{ctx.semester.name}</strong>
-                  {previousSemesters.length > 0 && (
-                    <span className="muted"> · first filed in {previousSemesters.map((p) => p.name).join(', ')}</span>
-                  )}
-                </div>
-                {!ctx.audioAnalysed && (
-                  <div className="small muted">
-                    Suggestions use artist history only. No audio analysis for this song yet.
+
+                {showPlayer && (
+                  <Player trackId={track.id} onError={onError} />
+                )}
+
+                {ctx.alreadyIn.length > 0 && (
+                  <div className="row">
+                    <span className="label">Already in</span>
+                    <div className="chips">{ctx.alreadyIn.map((id) => byId.get(id)).filter(Boolean).map((p) => (
+                      <span key={p!.id} className="tag">{p!.name}</span>
+                    ))}</div>
                   </div>
                 )}
-              </div>
-              <div className="song-actions">
-                <button className="ghost small" onClick={() => api.openInSpotify(track.uri).catch(onError)}>Open in Spotify</button>
-                <button className="ghost small" onClick={() => setShowPlayer((v) => !v)}>{showPlayer ? 'Hide' : 'Show'} player (P)</button>
-              </div>
-            </div>
 
-            {showPlayer && (
-              <Player trackId={track.id} onError={onError} />
-            )}
-
-            {ctx.alreadyIn.length > 0 && (
-              <div className="row">
-                <span className="label">Already in</span>
-                <div className="chips">{ctx.alreadyIn.map((id) => byId.get(id)).filter(Boolean).map((p) => (
-                  <span key={p!.id} className="tag">{p!.name}</span>
-                ))}</div>
+                <div className="row suggest">
+                  <span className="label">Suggested vibes</span>
+                  <div className="chips">
+                    {suggestions.length === 0 && (
+                      <span className="muted small">No suggestions for this song yet. Pick a mood and pace below.</span>
+                    )}
+                    {suggestions.map((s, i) => chip(byId.get(s.playlistId), {
+                      num: i + 1, hint: s.reasons.join(' · '),
+                      fit: s.score / Math.max(0.0001, ...suggestions.map((x) => x.score)),
+                    }))}
+                  </div>
+                </div>
               </div>
-            )}
 
-            <div className="row">
-              <span className="label">Defaults</span>
-              <div className="chips">
-                {ctx.semester.playlistId
-                  ? chip(byId.get(ctx.semester.playlistId))
-                  : <span className="tag warn">No “{ctx.semester.name}” playlist. Create it in Spotify, then Sync.</span>}
-                {ofKind('internal').map((p) => chip(p))}
-                {ofKind('skimmed').map((p) => chip(p, { hint: 'auto when it earns a real playlist' }))}
-              </div>
-            </div>
+              <div className="card-file">
+                <div className="row">
+                  <span className="label">Defaults</span>
+                  <div className="chips">
+                    {ctx.semester.playlistId
+                      ? chip(byId.get(ctx.semester.playlistId))
+                      : <span className="tag warn">No “{ctx.semester.name}” playlist. Create it in Spotify, then Sync.</span>}
+                    {ofKind('internal').map((p) => chip(p))}
+                    {ofKind('skimmed').map((p) => chip(p, { hint: 'auto when it earns a real playlist' }))}
+                  </div>
+                </div>
 
-            <div className="row">
-              <span className="label">Gold <kbd>G</kbd></span>
-              <div className="chips">
-                {ctx.gold.playlistId
-                  ? chip(byId.get(ctx.gold.playlistId))
-                  : <span className="tag">No “{ctx.gold.name}” playlist yet</span>}
-                {ofKind('gold_all').map((p) => chip(p, { hint: 'auto with any year’s Gold' }))}
-                {olderGold.length > 0 && <span className="tag warn">Already in {olderGold.map((p) => p.name).join(', ')}</span>}
-              </div>
-            </div>
+                <div className="row">
+                  <span className="label">Gold <kbd>G</kbd></span>
+                  <div className="chips">
+                    {ctx.gold.playlistId
+                      ? chip(byId.get(ctx.gold.playlistId))
+                      : <span className="tag">No “{ctx.gold.name}” playlist yet</span>}
+                    {ofKind('gold_all').map((p) => chip(p, { hint: 'auto with any year’s Gold' }))}
+                    {olderGold.length > 0 && <span className="tag warn">Already in {olderGold.map((p) => p.name).join(', ')}</span>}
+                  </div>
+                </div>
 
-            <div className="row">
-              <span className="label">Suggested vibes</span>
-              <div className="chips">
-                {suggestions.length === 0 && (
-                  <span className="muted small">No suggestions for this song yet. Pick a mood and pace below.</span>
+                <hr className="divider after" />
+
+                <div className="row after">
+                  <span className="label">Mood × pace</span>
+                  <div className="grid">
+                    <div />
+                    {PACES.map((pace) => <div key={pace} className="grid-head">{PACE_LABEL[pace]}</div>)}
+                    {MOODS.map((mood) => (
+                      <Fragment key={mood}>
+                        <div className="grid-head">{MOOD_LABEL[mood]}</div>
+                        {PACES.map((pace) => {
+                          const s = scores.find((c) => c.mood === mood && c.pace === pace)?.score ?? 0;
+                          const cellPlaylists = playlists.filter((p) => p.kind === 'vibe' && p.mood === mood && p.pace === pace);
+                          const chosen = cellPlaylists.filter((p) => final.has(p.id)).length;
+                          const isFocus = focus?.mood === mood && focus.pace === pace;
+                          return (
+                            <button key={cellKey(mood, pace)} className={`cell ${mood}${isFocus ? ' focus' : ''}`}
+                              onClick={() => setFocus(isFocus ? null : { mood, pace })} disabled={cellPlaylists.length === 0}>
+                              <span className="cell-bar" style={{ width: `${(s / maxScore) * 100}%` }} />
+                              <span className="cell-text">
+                                {cellPlaylists.length} lists{chosen > 0 ? ` · ${chosen} picked` : ''}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </Fragment>
+                    ))}
+                  </div>
+                </div>
+                {focus && (
+                  <div className="row after">
+                    <span className="label">{MOOD_LABEL[focus.mood]} · {PACE_LABEL[focus.pace]}</span>
+                    <div className="chips">
+                      {ofKind('pool').filter((p) => p.mood === focus.mood).map((p) => chip(p))}
+                      {playlists.filter((p) => p.kind === 'vibe' && p.mood === focus.mood && p.pace === focus.pace).map((p) => chip(p))}
+                    </div>
+                  </div>
                 )}
-                {suggestions.map((s, i) => chip(byId.get(s.playlistId), { num: i + 1, hint: s.reasons.join(' · ') }))}
-              </div>
-            </div>
 
-            <hr className="divider" />
+                <div className="row after">
+                  <span className="label">Exercise</span>
+                  <div className="chips">{ofKind('exercise').map((p) => chip(p))}</div>
+                </div>
 
-            <div className="row">
-              <span className="label">Mood × pace</span>
-              <div className="grid">
-                <div />
-                {PACES.map((pace) => <div key={pace} className="grid-head">{PACE_LABEL[pace]}</div>)}
-                {MOODS.map((mood) => (
-                  <Fragment key={mood}>
-                    <div className="grid-head">{MOOD_LABEL[mood]}</div>
-                    {PACES.map((pace) => {
-                      const s = scores.find((c) => c.mood === mood && c.pace === pace)?.score ?? 0;
-                      const cellPlaylists = playlists.filter((p) => p.kind === 'vibe' && p.mood === mood && p.pace === pace);
-                      const chosen = cellPlaylists.filter((p) => final.has(p.id)).length;
-                      const isFocus = focus?.mood === mood && focus.pace === pace;
-                      return (
-                        <button key={cellKey(mood, pace)} className={`cell ${mood}${isFocus ? ' focus' : ''}`}
-                          onClick={() => setFocus(isFocus ? null : { mood, pace })} disabled={cellPlaylists.length === 0}>
-                          <span className="cell-bar" style={{ width: `${(s / maxScore) * 100}%` }} />
-                          <span className="cell-text">
-                            {cellPlaylists.length} lists{chosen > 0 ? ` · ${chosen} picked` : ''}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </Fragment>
-                ))}
-              </div>
-            </div>
-            {focus && (
-              <div className="row">
-                <span className="label">{MOOD_LABEL[focus.mood]} · {PACE_LABEL[focus.pace]}</span>
-                <div className="chips">
-                  {ofKind('pool').filter((p) => p.mood === focus.mood).map((p) => chip(p))}
-                  {playlists.filter((p) => p.kind === 'vibe' && p.mood === focus.mood && p.pace === focus.pace).map((p) => chip(p))}
+                <div className="row after">
+                  <span className="label">
+                    <button className="link" onClick={() => setShowMore((v) => !v)}>{showMore ? '▾' : '▸'} More</button>
+                  </span>
+                  {showMore ? (
+                    <div className="chips">
+                      {ofKind('pool').map((p) => chip(p))}
+                      {ofKind('idea').map((p) => chip(p))}
+                      {uncategorisedVibes.map((p) => chip(p))}
+                      {ofKind('unsorted').filter((p) => p.owned).map((p) => chip(p))}
+                    </div>
+                  ) : (
+                    <span className="muted small">Random Ideas, pools and uncategorised playlists</span>
+                  )}
                 </div>
               </div>
-            )}
-
-            <div className="row">
-              <span className="label">Exercise</span>
-              <div className="chips">{ofKind('exercise').map((p) => chip(p))}</div>
-            </div>
-
-            <div className="row">
-              <span className="label">
-                <button className="link" onClick={() => setShowMore((v) => !v)}>{showMore ? '▾' : '▸'} More</button>
-              </span>
-              {showMore ? (
-                <div className="chips">
-                  {ofKind('pool').map((p) => chip(p))}
-                  {ofKind('idea').map((p) => chip(p))}
-                  {uncategorisedVibes.map((p) => chip(p))}
-                  {ofKind('unsorted').filter((p) => p.owned).map((p) => chip(p))}
-                </div>
-              ) : (
-                <span className="muted small">Random Ideas, pools and uncategorised playlists</span>
-              )}
             </div>
 
             <footer className="card-foot">
@@ -621,8 +631,10 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
 
 type ChipState = 'on' | 'auto' | 'off' | 'already';
 
-function Chip({ playlist, state, onClick, num, hint }: {
+function Chip({ playlist, state, onClick, num, hint, fit }: {
   playlist: Playlist; state: ChipState; onClick: () => void; num?: number; hint?: string;
+  /** A suggestion's score against the top one, drawn as a bar in the wide layout. */
+  fit?: number;
 }) {
   const title = [
     playlist.description,
@@ -632,9 +644,10 @@ function Chip({ playlist, state, onClick, num, hint }: {
   return (
     <button className={`chip ${state}`} onClick={onClick} disabled={state === 'already'} title={title || undefined}>
       {num !== undefined && <kbd>{num}</kbd>}
-      <span>{playlist.name}</span>
+      <span className="chip-name">{playlist.name}</span>
       {state === 'auto' && <span className="chip-note">auto</span>}
-      {hint && num !== undefined && <span className="chip-note">{hint.split(' · ')[0]}</span>}
+      {hint && num !== undefined && <span className="chip-note chip-reason">{hint.split(' · ')[0]}</span>}
+      {fit !== undefined && <span className="chip-fit" aria-hidden><span style={{ width: `${fit * 100}%` }} /></span>}
     </button>
   );
 }
