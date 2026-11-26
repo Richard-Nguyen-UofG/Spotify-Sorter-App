@@ -15,4 +15,5 @@ window.__superWeb = {
   },
   setToken: (token) => invoke('set_token', { token }),
   webLogin: () => invoke('spotify_web_login'),
+  signIn: (url, redirectPrefix) => invoke('spotify_sign_in', { url, redirectPrefix }),
 };

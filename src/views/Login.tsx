@@ -51,7 +51,21 @@ export default function Login({ status, onChanged }: { status: Status; onChanged
         <h1>Spotify Sorter</h1>
         <p className="muted">File your finished Liked Songs into the right playlists, then unlike them in one go.</p>
 
-        {api.isNativeiOS() ? (
+        {api.canSignIn() && status.hasClientId ? (
+          <>
+            <p>Sign in once, here or on your other device. It covers both.</p>
+            <button disabled={busy} onClick={() => {
+              setBusy(true);
+              setError(null);
+              api.signIn()
+                .then(async (done) => { if (done) await onChanged(); })
+                .catch((e) => setError(errorText(e)))
+                .finally(() => setBusy(false));
+            }}>
+              {busy ? 'Signing in…' : 'Sign in to Spotify'}
+            </button>
+          </>
+        ) : api.isNativeiOS() ? (
           // The sign-in redirects to 127.0.0.1, which on the phone isn't the Mac mini.
           <>
             <p>

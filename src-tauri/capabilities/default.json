@@ -8,6 +8,7 @@
     "allow-api-request",
     "allow-set-token",
     "allow-open-external",
-    "allow-spotify-web-login"
+    "allow-spotify-web-login",
+    "allow-spotify-sign-in"
   ]
 }

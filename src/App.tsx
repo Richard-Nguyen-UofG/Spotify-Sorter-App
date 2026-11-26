@@ -7,6 +7,7 @@ import Login from './views/Login';
 import Sort from './views/Sort';
 import Playlists from './views/Playlists';
 import Explore from './views/Explore';
+import { loadLayout, PhoneMenu, saveLayout, type MenuItem, type PhoneLayout } from './views/PhoneMenu';
 
 type Tab = 'sort' | 'explore' | 'playlists';
 
@@ -24,6 +25,7 @@ export default function App() {
   const [mlRunning, setMlRunning] = useState(false);
   const [mlProgress, setMlProgress] = useState<SyncProgress | null>(null);
   const [mlVersion, setMlVersion] = useState(0);
+  const [layout, setLayout] = useState<PhoneLayout>(loadLayout);
   const [deferred, setDeferred] = useState<{ count: number; requests: number } | null>(null);
 
   const refreshStatus = useCallback(async () => {
@@ -89,6 +91,13 @@ export default function App() {
       void runMlRef.current();
     }, 4000);
   }, []);
+
+  // The sync summary needs no answer, so it leaves by itself.
+  useEffect(() => {
+    if (!notice?.startsWith('Synced:')) return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const syncRunning = useRef(false);
   const sync = useCallback(async (force = false, allowLarge = false) => {
@@ -213,8 +222,40 @@ export default function App() {
     `Click to turn ${status.backgroundEnabled ? 'off' : 'on'}.`,
   ].filter(Boolean).join('\n\n');
 
+  const phone = api.isPhone();
+  const menu = (extra: MenuItem[] = []) => {
+    const items: MenuItem[] = [
+      ...extra,
+      { label: syncing ? 'Syncing…' : 'Sync with Spotify', disabled: syncing, onClick: () => void sync(false) },
+    ];
+    if (status.mlAvailable) {
+      items.push({ label: mlRunning ? 'Analysing…' : 'Analyse audio', disabled: mlRunning, onClick: () => void runMl() });
+    }
+    items.push({
+      label: `Daily sync: ${status.backgroundEnabled ? 'on' : 'off'}${backgroundProblem ? ' ⚠' : ''}`,
+      onClick: () => void toggleBackground(),
+    });
+    if (api.canSignIn()) {
+      items.push({
+        label: 'Sign in to Spotify again',
+        onClick: () => void api.signIn()
+          .then(async (done) => { if (done) { setNotice('Signed in to Spotify.'); await refreshStatus(); } })
+          .catch(reportError),
+      });
+    }
+    items.push({ label: 'Log out (all devices)', confirm: 'Tap again to log out everywhere', onClick: () => void logout() });
+    return (
+      <PhoneMenu layout={layout} onLayout={(l) => { setLayout(l); saveLayout(l); }} items={items}
+        footer={[`${status.displayName ?? ''} · ${status.apiCallsToday} Spotify requests today`]} />
+    );
+  };
+  const tabTitle = tab === 'explore' ? 'Explore' : 'Playlists';
+
   return (
-    <div className="app">
+    <div className={`app${phone ? ' phone' : ''}`}>
+      {phone ? tab !== 'sort' && (
+        <div className="phone-head"><strong>{tabTitle}</strong><div className="spacer" />{menu()}</div>
+      ) : (
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark" aria-hidden>≡</span> Spotify Sorter
@@ -259,6 +300,7 @@ export default function App() {
           <button className="ghost" onClick={logout}>Log out</button>
         </div>
       </header>
+      )}
 
       {syncing && progress && (
         <div className="progress">
@@ -291,7 +333,7 @@ export default function App() {
         <div className="banner warn">
           <span>
             Spotify hasn't granted all the permissions this version needs ({status.missingScopes.join(', ')}).
-            Reconnect once on the Mac mini to approve them; your data stays as it is.
+            Reconnect to approve them (on the Mac mini, or in an app with a Sign in button); your data stays as it is.
           </span>
           <button className="small" onClick={logout}>Reconnect</button>
         </div>
@@ -316,6 +358,7 @@ export default function App() {
             onChanged={async () => { await loadData(); await refreshStatus(); }}
             onError={reportError}
             onNotice={setNotice}
+            phone={phone ? { layout, menu } : undefined}
           />
         ) : tab === 'explore' ? (
           <Explore
@@ -330,6 +373,16 @@ export default function App() {
             onCategoriesChanged={onCategoriesChanged} />
         )}
       </main>
+
+      {phone && (
+        <nav className="phone-nav">
+          <button className={tab === 'sort' ? 'active' : ''} onClick={() => setTab('sort')}>Sort · {pendingQueue}</button>
+          <button className={tab === 'explore' ? 'active' : ''} onClick={() => setTab('explore')}>Explore</button>
+          <button className={tab === 'playlists' ? 'active' : ''} onClick={() => setTab('playlists')}>
+            Playlists{unsortedCount > 0 ? ` · ${unsortedCount}` : ''}
+          </button>
+        </nav>
+      )}
     </div>
   );
 }

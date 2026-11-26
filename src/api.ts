@@ -123,7 +123,13 @@ interface SuperWebBridge {
   /** Desktop shell only: signs the shell's browser storage in to Spotify, so embeds play full songs.
    * Emits `spotify-web-login` when done. */
   webLogin?(): Promise<void>;
+  /** Opens Spotify's sign-in page and resolves with the redirect URL it ends on (starting with
+   * `redirectPrefix`), without loading it. Rejects with `CANCELLED` if the user closes it. */
+  signIn?(url: string, redirectPrefix: string): Promise<string>;
 }
+
+/** Fired on `window` after signing in through `api.signIn`, so embeds reload. */
+export const SIGNED_IN_EVENT = 'spotify-signed-in';
 
 declare global {
   interface Window {
@@ -233,6 +239,26 @@ export const api = {
   },
   canWebLogin: () => !!window.__superWeb?.webLogin,
   webLogin: async () => window.__superWeb?.webLogin?.(),
+  isPhone: () => !!window.__superWeb?.isNativeiOS && /iPhone|iPad|iPod/.test(navigator.userAgent),
+  canSignIn: () => !!window.__superWeb?.signIn,
+  /** Signs the service in to Spotify, for every device. False if cancelled. */
+  signIn: async (): Promise<boolean> => {
+    const bridge = window.__superWeb;
+    if (!bridge?.signIn) return false;
+    const { redirectUri } = await req<Status>('GET', '/api/status');
+    const { authUrl } = await req<{ authUrl: string }>('POST', '/api/login/start');
+    let redirect: string;
+    try {
+      redirect = await bridge.signIn(authUrl, redirectUri);
+    } catch (e) {
+      await req<void>('POST', '/api/login/cancel');
+      if (errorText(e).includes('CANCELLED')) return false;
+      throw e;
+    }
+    await req<void>('POST', '/api/login/complete', { redirectUrl: redirect });
+    window.dispatchEvent(new Event(SIGNED_IN_EVENT));
+    return true;
+  },
   openExternal: async (url: string) => {
     if (window.__superWeb) {
       await window.__superWeb.openExternal(url);

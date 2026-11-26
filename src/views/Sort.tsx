@@ -1,9 +1,11 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorText, type Mood, type Pace, type Playlist, type QueueItem, type Status, type TrackContext } from '../api';
 import {
   autoIds, cellKey, cellScores, emptySelection, finalIds, fromStaged, MOODS, PACES, toggle, type Selection,
 } from '../filing';
 import Player from './Player';
+import PhoneSort from './PhoneSort';
+import type { MenuItem, PhoneLayout } from './PhoneMenu';
 
 interface Props {
   playlists: Playlist[];
@@ -15,6 +17,8 @@ interface Props {
   onChanged: () => Promise<void>;
   onError: (e: unknown) => void;
   onNotice: (text: string) => void;
+  /** Set on the phone, which has its own layouts. */
+  phone?: { layout: PhoneLayout; menu: (extra: MenuItem[]) => ReactNode };
 }
 
 const PACE_LABEL: Record<Pace, string> = { high: 'High', med: 'Med', low: 'Low' };
@@ -80,7 +84,7 @@ function isTyping(target: EventTarget | null) {
   return target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
 }
 
-export default function Sort({ playlists, queue, canRevert, stats, refreshKey, onChanged, onError, onNotice }: Props) {
+export default function Sort({ playlists, queue, canRevert, stats, refreshKey, onChanged, onError, onNotice, phone }: Props) {
   const [sort, setSort] = useState<SortState>(loadSort);
   const [sortOpen, setSortOpen] = useState(false);
   const sortRef = useRef<HTMLDivElement>(null);
@@ -271,8 +275,8 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
     }
   };
 
-  const revert = async () => {
-    if (!confirmRevert) {
+  const revert = async (confirmed = false) => {
+    if (!confirmed && !confirmRevert) {
       setConfirmRevert(true);
       setTimeout(() => setConfirmRevert(false), 4000);
       return;
@@ -308,6 +312,71 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
     return () => window.removeEventListener('keydown', onKey);
   }, [flip, suggestions, ctx, stageAndNext, goTo]);
 
+  const sortControl = (
+    <div className="phone-sortby">
+      <select aria-label="Sort queue by" value={sort.option} onChange={(e) => selectSort(e.target.value as SortOption)}>
+        {SORT_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+      </select>
+      <button className="ghost round" aria-label="Reverse order" onClick={() => selectSort(sort.option)}>
+        {sort.direction === 'asc' ? '↑' : '↓'}
+      </button>
+    </div>
+  );
+
+  if (phone) {
+    return (
+      <PhoneSort
+        layout={phone.layout} menu={phone.menu} playlists={playlists} queue={sortedQueue} current={current}
+        ctx={ctx} suggestions={suggestions} byId={byId}
+        chipState={(id) => already.has(id) ? 'already' : final.has(id) ? (auto.has(id) && !sel.picked.has(id) ? 'auto' : 'on') : 'off'}
+        flip={flip} pickedCount={final.size} stagedCount={stagedCount} unlike={unlike} setUnlike={setUnlike}
+        focus={focus} setFocus={setFocus} busy={busy} canRevert={canRevert} sortControl={sortControl}
+        select={setCurrentId} step={goTo} stageAndNext={() => void stageAndNext()} unstage={() => void unstageCurrent()}
+        commit={() => void commit()} revert={() => void revert(true)} onError={onError}
+      />
+    );
+  }
+
+  const sortDropdown = (
+    <div className="sort-dropdown" ref={sortRef}>
+      <button
+        type="button"
+        className="link small sort-trigger"
+        onClick={() => setSortOpen((o) => !o)}
+        aria-expanded={sortOpen}
+        aria-haspopup="menu"
+        title="Sort queue"
+      >
+        <span>{SORT_OPTIONS.find((o) => o.id === sort.option)?.label}</span>
+        <span className="sort-arrow">{sort.direction === 'asc' ? '↑' : '↓'}</span>
+        <span className="chevron">{sortOpen ? '▴' : '▾'}</span>
+      </button>
+      {sortOpen && (
+        <ul className="sort-menu" role="menu">
+          {SORT_OPTIONS.map((opt) => {
+            const isActive = opt.id === sort.option;
+            return (
+              <li key={opt.id} role="none">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`sort-menu-item${isActive ? ' active' : ''}`}
+                  onClick={() => {
+                    selectSort(opt.id);
+                    setSortOpen(false);
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  {isActive && <span className="sort-arrow">{sort.direction === 'asc' ? '↑' : '↓'}</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+
   if (queue.length === 0) {
     return (
       <div className="empty">
@@ -316,7 +385,7 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
         {/* Committing the last song empties the queue; the commit must still be undoable. */}
         {canRevert && (
           <div>
-            <button className="ghost" onClick={revert} disabled={busy}>
+            <button className="ghost" onClick={() => void revert()} disabled={busy}>
               {busy ? 'Working…' : confirmRevert ? 'Click again to undo last commit' : 'Undo last commit'}
             </button>
           </div>
@@ -351,43 +420,7 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
         <div className="queue-head">
           <strong>Liked Songs</strong>
           <div className="queue-sort">
-            <div className="sort-dropdown" ref={sortRef}>
-              <button
-                type="button"
-                className="link small sort-trigger"
-                onClick={() => setSortOpen((o) => !o)}
-                aria-expanded={sortOpen}
-                aria-haspopup="menu"
-                title="Sort queue"
-              >
-                <span>{SORT_OPTIONS.find((o) => o.id === sort.option)?.label}</span>
-                <span className="sort-arrow">{sort.direction === 'asc' ? '↑' : '↓'}</span>
-                <span className="chevron">{sortOpen ? '▴' : '▾'}</span>
-              </button>
-              {sortOpen && (
-                <ul className="sort-menu" role="menu">
-                  {SORT_OPTIONS.map((opt) => {
-                    const isActive = opt.id === sort.option;
-                    return (
-                      <li key={opt.id} role="none">
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className={`sort-menu-item${isActive ? ' active' : ''}`}
-                          onClick={() => {
-                            selectSort(opt.id);
-                            setSortOpen(false);
-                          }}
-                        >
-                          <span>{opt.label}</span>
-                          {isActive && <span className="sort-arrow">{sort.direction === 'asc' ? '↑' : '↓'}</span>}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
+            {sortDropdown}
             <span className="muted small">· {sortedQueue.length}</span>
           </div>
         </div>
@@ -574,7 +607,7 @@ export default function Sort({ playlists, queue, canRevert, stats, refreshKey, o
         )}
         <div className="spacer" />
         {canRevert && (
-          <button className="ghost" onClick={revert} disabled={busy}>
+          <button className="ghost" onClick={() => void revert()} disabled={busy}>
             {confirmRevert ? 'Click again to undo last commit' : 'Undo last commit'}
           </button>
         )}

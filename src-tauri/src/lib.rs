@@ -3,6 +3,7 @@
 
 mod events;
 mod service;
+mod sign_in;
 mod token;
 
 use std::sync::Arc;
@@ -99,7 +100,8 @@ pub fn run() {
             api_request,
             set_token,
             open_external,
-            spotify_web_login
+            spotify_web_login,
+            sign_in::spotify_sign_in
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spotify Sorter");
