@@ -38,7 +38,7 @@ SSH; set `SPOTIFY_SORTER_UI` to copy from elsewhere). Then rebuild.
 ## How it talks to the service
 
 - Addresses: `http://192.168.2.80:8899`, then `http://richards-mac-mini.tail3bb0f5.ts.net:8899`
-  (needs Tailscale on this PC when away from home).
+  (the second is unused here: this PC is on the Mac mini's network and doesn't need Tailscale).
 - The token is kept in Windows Credential Manager (`spotify-sorter`, `service_token`).
 - Writes change the real Spotify library, so each is sent exactly once, to an address whose
   `/api/health` just answered, with a 2-hour timeout. Only reads try the other address. A write
